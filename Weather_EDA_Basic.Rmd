@@ -1,0 +1,320 @@
+---
+title: "STATS600 Weather EDA - All 15 Airports"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    self_contained: true
+---
+
+Data cleaning follows `STATS600_trial(1).Rmd`. Run with `weather.rda` in the working directory. This file contains only cleaning and basic temperature exploration; no model fitting, seasonal fits, or new weather predictors.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(lubridate)
+
+load("weather.rda")
+
+airports = c("ABQ", "ATL", "BOS", "DEN", "DFW", "DLH", "DTW",
+             "EYW", "IAD", "LAN", "LAX", "SEA", "SFO", "SLC", "TVC")
+response_cols = c("Min.TemperatureF", "Mean.TemperatureF", "Max.TemperatureF",
+                  "delta_min", "delta_plus")
+max_k = 5 # planned predictor window
+# Keep the original 15-day eligibility restriction for later forecast EDA
+# to match the existing exploratory model_data.
+eligibility_k = 15
+horizons = 1:5
+train_all_days = TRUE
+knitr::opts_chunk$set(fig.width = 12, fig.height = 7, warning = FALSE)
+```
+
+## 1. Data preparation and cleaning
+
+```{r clean-data}
+dates = as.Date(rownames(weather))
+stopifnot(!anyNA(dates), all(diff(dates) == 1))
+
+airport_list = list()
+event_types = c("Fog", "Rain", "Snow", "Thunderstorm", "Hail", "Tornado")
+
+for(airport in airports) {
+  current_df = weather[, startsWith(colnames(weather), paste0(airport, "_")), drop = FALSE]
+  colnames(current_df) = sub(paste0("^", airport, "_"), "", colnames(current_df))
+  
+  current_df$Max.Gust.SpeedMPH = ifelse(
+    is.na(current_df$Max.Gust.SpeedMPH),
+    current_df$Mean.Wind.SpeedMPH,
+    current_df$Max.Gust.SpeedMPH
+  )
+  current_df$PrecipitationIn = as.character(current_df$PrecipitationIn)
+  current_df$PrecipitationIn = ifelse(current_df$PrecipitationIn == "T", "0", current_df$PrecipitationIn)
+  
+  events = trimws(as.character(current_df$Events))
+
+  events[!is.na(events) & events == ""] = "None"
+  
+  current_df$Events = NULL
+  
+  for(event in event_types) {
+    current_df[[paste0("Events_", event)]] = as.numeric(
+      grepl(event, events, fixed = TRUE)
+    )
+  }
+  
+  remaining_events = gsub(
+    paste(c(event_types, "None"), collapse = "|"),
+    "",
+    events
+  )
+  current_df$Events_Other = as.numeric(
+    grepl("[[:alpha:]]", remaining_events)
+  )
+  current_df$Events_Missing = as.numeric(is.na(events))
+  current_df$Events_None = as.numeric(
+    !is.na(events) & events == "None"
+  ) 
+  
+  # Convert numeric weather columns safely, including factors.
+  current_df = current_df |>
+    mutate(across(everything(), ~as.numeric(as.character(.x))))
+  
+  current_df$delta_min = current_df$Mean.TemperatureF - current_df$Min.TemperatureF # Adjusted responses
+  current_df$delta_plus = current_df$Max.TemperatureF - current_df$Mean.TemperatureF
+  current_df$date = dates
+  current_df$airport = airport
+  airport_list[[airport]] = current_df
+}
+
+weather_long = bind_rows(airport_list) |>
+  arrange(airport, date)
+
+predictor_cols = setdiff(colnames(weather_long), c("airport", "date"))
+years = sort(unique(year(weather_long$date)))
+stopifnot(length(years) == 10)
+```
+
+```{r clean-temperatures}
+temp_cols = c("Max.TemperatureF", "Mean.TemperatureF", "Min.TemperatureF")
+
+weather_long_raw = weather_long
+
+temp_outliers = weather_long |>
+  filter(if_any(all_of(temp_cols), ~.x > 150 | .x < -100)) |>
+  select(airport, date, all_of(temp_cols), delta_min, delta_plus)
+
+weather_long = weather_long |>
+  mutate(across(all_of(temp_cols), ~ifelse(.x > 150 | .x < -100, NA_real_, .x)))
+
+weather_long$delta_min = weather_long$Mean.TemperatureF - weather_long$Min.TemperatureF
+weather_long$delta_plus = weather_long$Max.TemperatureF - weather_long$Mean.TemperatureF
+
+temp_inconsistent = weather_long |>
+  filter(Max.TemperatureF < Mean.TemperatureF | Mean.TemperatureF < Min.TemperatureF) |>
+  select(airport, date, all_of(temp_cols), delta_min, delta_plus)
+
+weather_long = weather_long |>
+  mutate(inconsistent = coalesce(Max.TemperatureF < Mean.TemperatureF, FALSE) |
+           coalesce(Mean.TemperatureF < Min.TemperatureF, FALSE)) |>
+  mutate(across(all_of(temp_cols), ~ifelse(inconsistent, NA_real_, .x))) |>
+  select(-inconsistent)
+
+weather_long$delta_min = weather_long$Mean.TemperatureF - weather_long$Min.TemperatureF
+weather_long$delta_plus = weather_long$Max.TemperatureF - weather_long$Mean.TemperatureF
+
+stopifnot(all(weather_long$delta_min >= 0, na.rm = TRUE),
+          all(weather_long$delta_plus >= 0, na.rm = TRUE))
+
+data.frame(outlier_rows = nrow(temp_outliers),
+           inconsistent_rows_after_outlier_cleaning = nrow(temp_inconsistent))
+temp_outliers |> count(airport, sort = TRUE)
+temp_inconsistent |> count(airport, sort = TRUE)
+```
+
+## 2. Basic temperature exploration
+
+### Before and after cleaning
+
+```{r variance-comparison}
+variance_comparison = bind_rows(
+  weather_long_raw |> mutate(stage = "Before cleaning"),
+  weather_long |> mutate(stage = "After cleaning")
+) |>
+  group_by(stage) |>
+  summarise(across(all_of(response_cols), ~var(.x, na.rm = TRUE)),
+            .groups = "drop")
+variance_comparison
+```
+
+```{r temperature-summary}
+weather_long |>
+  select(all_of(response_cols)) |>
+  summary()
+
+weather_long |>
+  group_by(airport) |>
+  summarise(across(all_of(response_cols), ~var(.x, na.rm = TRUE)),
+            .groups = "drop")
+```
+
+### Temperature time series (cleaned)
+
+```{r temperature-series, fig.height=12}
+weather_long |>
+  select(airport, date, all_of(temp_cols)) |>
+  pivot_longer(all_of(temp_cols), names_to = "temperature", values_to = "value") |>
+  ggplot(aes(date, value, color = temperature)) +
+  geom_line(linewidth = 0.2, alpha = 0.7) +
+  facet_wrap(~airport, ncol = 3) +
+  theme_bw() + labs(x = NULL, y = "Temperature (F)")
+```
+
+### Temperature and delta boxplots
+
+```{r cleaned-distributions, fig.height=8}
+weather_long |>
+  select(airport, all_of(response_cols)) |>
+  pivot_longer(all_of(response_cols), names_to = "response", values_to = "value") |>
+  ggplot(aes(airport, value)) +
+  geom_boxplot(outlier.size = 0.5) +
+  facet_wrap(~response, scales = "free_y") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+### Missingness after cleaning
+
+```{r missingness, fig.height=8}
+missing_df = weather_long |>
+  group_by(airport) |>
+  summarise(across(all_of(predictor_cols), ~mean(!is.finite(.x))),
+            .groups = "drop") |>
+  pivot_longer(-airport, names_to = "predictor", values_to = "prop_missing")
+missing_df |> arrange(desc(prop_missing)) |> head(30)
+
+ggplot(missing_df, aes(airport, predictor, fill = prop_missing)) +
+  geom_tile() + scale_fill_viridis_c(limits = c(0, 1)) + theme_bw()
+```
+
+All temperature plots above use the full cleaned historical series, without dropping dates. Later forecast-specific EDA should restrict origins to the same eligible dates as the model being evaluated (currently the original 15-day eligibility rule, even when retaining only five predictor lags).
+
+### Self-correlation decay
+
+```{r}
+max_acf_lag = 15
+
+acf_cols = unique(c(predictor_cols, response_cols))
+
+self_cors_list = list()
+
+for(airport in airports) {
+
+  current_df = weather_long |>
+    filter(.data$airport == .env$airport) |>
+    arrange(date)
+
+  for(p in acf_cols) {
+
+    x = current_df[[p]]
+
+    for(k in 0:max_acf_lag) {
+
+      x_lagged = dplyr::lag(x, n = k)
+
+      valid = is.finite(x) & 
+        is.finite(x_lagged) &
+        year(current_df$date) == year(current_df$date - k)
+
+      current_cor = if(
+        sum(valid) > 1 &&
+        sd(x[valid]) > 0 &&
+        sd(x_lagged[valid]) > 0
+      ) {
+        cor(x[valid], x_lagged[valid])
+      } else {
+        NA_real_
+      }
+
+      self_cors_list[[length(self_cors_list)+1]] = data.frame(
+        airport = airport,
+        predictor = p,
+        lag = k,
+        correlation = current_cor,
+        n = sum(valid)
+      )
+    }
+  }
+}
+
+self_cors_df = bind_rows(self_cors_list)
+
+avg_self_cors_df = self_cors_df |> # average correlation across airports
+  group_by(predictor, lag) |>
+  summarise(
+    correlation = mean(correlation, na.rm = TRUE),
+    n_airports = sum(is.finite(correlation)),
+    .groups = "drop"
+  )
+
+ggplot(
+  data = avg_self_cors_df,
+  aes(x = lag, y = correlation)
+) +
+  geom_line(linewidth = 1, color = "royalblue3") +
+  geom_point(color = "royalblue3") +
+  geom_vline(xintercept = 5, linetype = "dashed", col = "red") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  facet_wrap(~predictor, ncol = 4) +
+  scale_x_continuous(breaks = seq(0, 15, 3)) +
+  coord_cartesian(ylim = c(-1, 1)) +
+  xlab("Lag (days)") +
+  ylab("Average self-correlation") +
+  theme_bw()
+```
+
+```{r}
+ggplot( # just temperature variables
+  data = avg_self_cors_df |>
+    filter(predictor %in% response_cols),
+  aes(
+    x = lag,
+    y = correlation,
+    color = predictor
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_point() +
+  geom_vline(xintercept = 5, linetype = "dashed", col = "red") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  scale_x_continuous(breaks = 0:15) +
+  xlab("Lag (days)") +
+  ylab("Average self-correlation") +
+  theme_bw()
+```
+```{r}
+for(p in acf_cols) { # by airport
+
+  current_plot = ggplot(
+    data = self_cors_df |>
+      filter(predictor == p),
+    aes(
+      x = lag,
+      y = correlation,
+      color = airport
+    )
+  ) +
+    geom_line(linewidth = 0.8) +
+    geom_point(size = 1) +
+    geom_vline(xintercept = 5, linetype = "dashed", col = "red") +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    scale_x_continuous(breaks = 0:15) +
+    coord_cartesian(ylim = c(-1, 1)) +
+    ggtitle(p) +
+    xlab("Lag (days)") +
+    ylab("Self-correlation") +
+    theme_bw()
+
+  print(current_plot)
+}
+```
+
+
