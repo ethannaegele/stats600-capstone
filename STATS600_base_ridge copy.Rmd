@@ -326,19 +326,18 @@ is_delta = function(response) { # so we can do different things like log transfo
 
 ### Notes on keeping delta positive
 
-Exponentiating a fitted log delta guarantees a positive prediction, so no prediction truncation is needed. In short, this is a small modeling approximation for zeros (and any positive values smaller than the floor). However, because the prediction objective is squared error in degrees F, a plain
-exponentiation need not estimate the conditional arithmetic mean. Specifically,
+Exponentiating a fitted log delta guarantees a positive prediction, so no prediction truncation is needed. We would also have to make a small modeling approximation for zeros, ie, set any 0 deltas to 0.1 or something (and any positive values smaller than the floor). 
+
+However, because the prediction objective is squared error in degrees F, if we exponentiate after fitting, we might not have estimated the conditional arithmetic mean. Specifically,
 
 E[exp(Y) | X] \neq exp(E[Y|X])
 
-But we want to minimize MSPE on the original temperature scale. This is why truncating is "better," or, at least, simpler; when I was exploring using a log-transform, I saw that we'd have to do some sort of "smearing" thing that was outside the scope of the course, so I decided that we should avoid this. It also would reduce computation time I think.
+But we want to minimize MSPE on the original temperature scale. This is why truncating is "better," or, at least, simpler; when I was exploring using a log-transform, I saw that we'd have to do some sort of "smearing" thing to account for this difference that seemed way outside the scope of the course. So I decided that we should avoid this and just do truncating. It also would reduce computation time I think.
 
 ## 4. Fitting one ridge path
 
-We use one function for preliminary CV, nested CV, and final fits, so the
-model-building procedure is consistent. All imputations and all smearing
-corrections are computed from the rows used for fitting only. We keep original
-observed responses for evaluation.
+We want one function for fitting ridge, to be used in the preliminary CV, nested CV, and final fits, so the
+model-building procedure is consistent. All imputations are computed from the rows used for fitting only. We keep original observed responses for evaluation (ie, we do not evaluate on deltas, but on min/mean/max).
 
 ```{r ridge-helpers}
 # Identify the appropriate training rows for the requested years and response.
@@ -350,7 +349,7 @@ training_idx = function(df, training_years, response) {
 
 # Fit an entire ridge path on one training set.
 # test_idx can contain one or more held-out years, or integer(0) for final fits.
-# keep_model = TRUE stores all training medians for later forecasting.
+# keep_model = TRUE stores all training medians for later forecasting. This avoids unecessary re-computation.
 fit_ridge_path = function(df, x, response, training_years,
                           test_idx = integer(0), keep_model = FALSE,
                           grid = lambda_grid) {
@@ -364,7 +363,6 @@ fit_ridge_path = function(df, x, response, training_years,
 
   
   # Impute any missing values / NAs with medians of the current training set. This avoids data leakage.
-  
   # The seasonal columns have no missing values; only need to impute NAs for some weather columns
   # For CV, skip median calculations on columns that have no missing entries.
   # For final models, save every weather median for future missing values.
@@ -380,11 +378,11 @@ fit_ridge_path = function(df, x, response, training_years,
     }
   }
   
-  fit = glmnet(
+  fit = glmnet( # glmnet fits ridge. alpha = 0 is the ridge penalty. 
     x = x_train, y = y_train,
     alpha = 0, family = "gaussian", lambda = grid,
     penalty.factor = penalty_factor,
-    standardize = TRUE, intercept = TRUE,
+    standardize = TRUE, intercept = TRUE, # standardize coefficients
     thresh = ridge_thresh, maxit = ridge_maxit
   )
 
@@ -394,7 +392,7 @@ fit_ridge_path = function(df, x, response, training_years,
     stop("Incomplete or different ridge path: inspect lambda grid/convergence.")
   }
 
-  # Prediction matrix: rows = test observations, columns = lambdas.
+  # Prediction matrix: rows = test observations, columns = lambdas. Use this to select optimal lambda.
   preds = matrix(numeric(0), nrow = 0, ncol = length(grid))
   if(length(test_idx) > 0) {
     preds = as.matrix(predict(fit, newx = x_test, s = grid))
@@ -546,6 +544,10 @@ saveRDS(list(prelim_paths = prelim_paths,
              ridge_maxit = ridge_maxit),
         "STATS600_preliminary_ridge_cv.rds")
 ```
+
+Some notes on prelim_paths matrix, because it's an important part of our code structure: 
+Each row = one held-out observation. So for the day 16 model, it has one row for day 16 of each month in 2005, then each month in 2006, and so on through 2014. Then each column corresponds to one value of lambda. Each entry is then the hold-out prediction for that day at every value of lambda.
+
 
 ```{r preliminary-plots, fig.width=10, fig.height=5}
 # Check whether the minimum is at the edge of the lambda grid.
