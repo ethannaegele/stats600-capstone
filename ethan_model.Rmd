@@ -1,0 +1,1530 @@
+---
+title: "Project scratch"
+author: "Ethan Naegele"
+date: "2026-11-18"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+load('weather.rda')
+```
+
+```{r}
+library(tidyverse)
+library(splines)
+library(glue)
+library(corrplot)
+library(tidyverse)
+library(lubridate)
+library(nlme)
+library(MASS)
+library(glmnet)
+```
+
+
+
+```{r}
+select <- dplyr::select # select should refer to dplyr's select
+```
+
+
+
+
+# Full version attempt
+
+## Dataset reorganization into appropriate long format
+
+```{r}
+
+
+load("weather.rda")
+
+weather_daily <- weather %>%
+  mutate(across(ends_with("_PrecipitationIn"), as.character)) %>%
+  rownames_to_column("Date") %>%
+  mutate(
+    Date = ymd(Date),
+    year = year(Date),
+    month = month(Date),
+    day = day(Date),
+    MonthYear = floor_date(Date, "month")
+  ) %>%
+  filter(day %in% 1:20) %>%
+  pivot_longer(
+    cols = matches("^[A-Z]{3}_"),
+    names_to = c("Airport", ".value"),
+    names_pattern = "^([^_]+)_(.*)$"
+  ) %>%
+  relocate(Airport, year, month, day, MonthYear, Date) %>%
+  arrange(Airport, Date)
+
+```
+
+
+```{r}
+weather_predictors <- weather_daily %>%
+  filter(day %in% 1:15) %>%
+  select(-Date, -MonthYear) %>%
+  pivot_wider(
+    id_cols = c(Airport, year, month),
+    names_from = day,
+    values_from = -c(Airport, year, month, day),
+    names_glue = "{.value}_day{day}",
+    names_sort = TRUE
+  )
+```
+
+```{r}
+outcome_vars <- c(
+  "Min.TemperatureF",
+  "Mean.TemperatureF",
+  "Max.TemperatureF"
+)
+
+weather_outcomes <- weather_daily %>%
+  filter(day %in% 16:20) %>%
+  select(
+    Airport, year, month, day, MonthYear, Date,
+    all_of(outcome_vars)
+  ) %>%
+  pivot_longer(
+    cols = all_of(outcome_vars),
+    names_to = "outcome",
+    values_to = "value"
+  ) %>%
+  mutate(
+    outcome = factor(outcome, levels = outcome_vars),
+    value = as.numeric(as.character(value))
+  )
+```
+
+
+
+```{r}
+weather_final <- weather_outcomes %>%
+  left_join(
+    weather_predictors,
+    by = c("Airport", "year", "month"),
+    relationship = "many-to-one"
+  ) %>%
+  arrange(Airport, year, month, day, outcome) %>%
+  mutate(
+    ID = row_number(),
+    AirportMonthYear = interaction(
+      Airport, MonthYear, drop = TRUE
+    )
+  ) %>%
+  relocate(
+    ID, AirportMonthYear, MonthYear, Date,
+    Airport, year, month, day, outcome, value
+  )
+```
+
+
+
+
+## data cleaning
+
+
+
+
+
+```{r}
+# drop max gust speed columns because there are too many NAs; drop all other NAs
+weather_final <- weather_final %>% 
+  select(-starts_with("Max.Gust.SpeedMPH")) %>% 
+  drop_na()
+
+```
+
+
+
+
+```{r}
+weather_final <- weather_final %>%
+  mutate(across(
+    starts_with("PrecipitationIn"),
+    ~ as.numeric(replace(as.character(.x),
+                         as.character(.x) == "T", "0.00"))
+  ))
+```
+
+
+
+```{r}
+weather_final <- weather_final %>%
+  mutate(across(
+    starts_with('Events'),
+    ~ as.factor(replace(as.character(.x),
+                        as.character(.x) == '',
+                        'NoEvent'))
+  ))
+```
+
+```{r}
+weather_final$ID <- factor(weather_final$ID)
+weather_final$year <- factor(weather_final$year)
+weather_final$month <- factor(weather_final$month, levels = 1:12)
+# Unique calendar month across all years
+weather_final$year_month <- interaction(weather_final$year, weather_final$month, drop = TRUE)
+weather_final$Airport <- factor(weather_final$Airport)
+```
+
+```{r}
+# new column: Day 15 temperature, where min, mean or max is chosen depending on the outcome for that row, so min goes with min, mean with mean, max with max
+weather_final <- weather_final %>%
+  mutate(
+    temp_day15 = case_when(
+      outcome == "Min.TemperatureF"  ~ Min.TemperatureF_day15,
+      outcome == "Mean.TemperatureF" ~ Mean.TemperatureF_day15,
+      outcome == "Max.TemperatureF"  ~ Max.TemperatureF_day15
+    )
+  ) %>%
+  relocate(temp_day15, .after = value)
+```
+
+
+
+
+
+```{r}
+# make sure numeric values are reasonable - wind direction and max wind speed may have values outside these bounds, but dew points, temps, humidities, etc should be constrained
+weather_final <- weather_final %>%
+  filter(if_all(
+    where(is.numeric) & !starts_with(c("WindDirDegrees", "year", "Max.Wind.SpeedMPH", "ID")),
+    ~ abs(.x) <= 150
+  ))
+```
+
+
+
+```{r}
+weather_small <- weather_final[weather_final$Airport %in% c('ABQ', 'ATL', 'BOS', 'DEN', 'DFW', 'DLH', 'DTW', 'EYW', 'IAD', 'LAN', 'LAX', 'SEA', 'SFO', 'SLC', 'TVC'),]
+```
+
+
+
+
+# Attempting full AIC + CV workflow
+
+```{r}
+
+prepare_weather_data <- function(weather, test_year = NULL) {
+
+  # Convert variables to appropriate types
+  weather$Airport <- factor(weather$Airport)
+  weather$month <- factor(weather$month)
+  weather$AirportMonthYear <- factor(weather$AirportMonthYear)
+  weather$year_month <- factor(weather$year_month)
+
+  # Convert safely, even if originally factors
+  weather$year <- as.integer(as.character(weather$year))
+  weather$day <- as.integer(as.character(weather$day))
+  weather$Date <- as.Date(weather$Date)
+
+  # Check year conversion
+  if (anyNA(weather$year)) {
+    stop("Missing or invalid year values.")
+  }
+
+  # Determine test year AFTER converting year
+  if (is.null(test_year)) {
+    test_year <- max(weather$year)
+  }
+
+  if (!test_year %in% weather$year) {
+    stop("Specified test year is not present in the data.")
+  }
+
+  # Forecast horizon
+  weather$horizon <- weather$day - 15
+
+  # Sort observations
+  weather <- weather[
+    order(weather$Airport, weather$year,
+          weather$month, weather$day),
+  ]
+
+  # Split by outcome
+  outcome_data <- split(
+    weather, weather$outcome, drop = TRUE
+  )
+
+  result <- lapply(outcome_data, function(d) {
+
+    d$outcome <- NULL
+
+    # Development and test datasets
+    development <- d[d$year < test_year, , drop = FALSE]
+    test <- d[d$year == test_year, , drop = FALSE]
+
+    # Check that neither dataset is empty
+    if (nrow(development) == 0) {
+      stop("Development dataset is empty.")
+    }
+
+    if (nrow(test) == 0) {
+      stop("Test dataset is empty.")
+    }
+
+    # Each element contains one validation year
+    folds <- split(development, development$year)
+
+    list(
+      development = development,
+      folds = folds,
+      test = test,
+      cv_years = sort(unique(development$year)),
+      test_year = test_year
+    )
+  })
+
+  return(result)
+}
+```
+
+
+
+```{r}
+weather_data <- prepare_weather_data(weather_small, test_year = 2014)
+```
+
+
+```{r}
+fit_aic_model <- function(
+    train,
+    lower,
+    upper,
+    random = NULL,
+    correlation = NULL,
+    weights = NULL,
+    direction = "forward",
+    control = lmeControl(),
+    gls_control = glsControl(),
+    final_method = "ML",
+    trace = 0
+) {
+
+  direction <- match.arg(
+    direction, c("forward", "backward", "both")
+  )
+
+  final_method <- match.arg(
+    final_method, c("ML", "REML")
+  )
+
+  # Ensure candidate models use the same observations
+  required_vars <- all.vars(upper)
+
+  if (!all(required_vars %in% names(train))) {
+    stop("Some variables in the upper formula are missing.")
+  }
+
+  candidate_data <- train[, required_vars, drop = FALSE]
+
+  if (anyNA(candidate_data)) {
+    stop("Missing values in candidate model variables.")
+  }
+  
+  bad_numeric <- vapply(
+    candidate_data,
+    function(x) {
+      is.numeric(x) && any(!is.finite(x))
+    },
+    logical(1)
+  )
+  
+  if (any(bad_numeric)) {
+    stop(
+      paste(
+        "Nonfinite values in:",
+        paste(names(bad_numeric)[bad_numeric], collapse = ", ")
+      )
+    )
+  }
+
+  train <- droplevels(train)
+
+  # Environment fix for stepAIC
+  environment(lower) <- environment()
+  environment(upper) <- environment()
+
+  # Choose starting formula based on search direction
+  start_formula <- if (direction == "backward") {
+    upper
+  } else {
+    lower
+  }
+
+  # Choose appropriate fitting function
+  if (!is.null(random)) {
+
+    # Linear mixed-effects model
+    model_type <- "lme"
+
+    initial_model <- nlme::lme(
+      fixed = start_formula,
+      random = random,
+      correlation = correlation,
+      weights = weights,
+      data = train,
+      method = "ML",
+      na.action = na.fail,
+      control = control
+    )
+
+  } else if (!is.null(correlation) || !is.null(weights)) {
+
+    # Generalized least squares
+    model_type <- "gls"
+
+    initial_model <- nlme::gls(
+      model = start_formula,
+      correlation = correlation,
+      weights = weights,
+      data = train,
+      method = "ML",
+      na.action = na.fail,
+      control = gls_control
+    )
+
+  } else {
+
+    # Ordinary least squares
+    model_type <- "lm"
+
+    initial_model <- stats::lm(
+      formula = start_formula,
+      data = train,
+      na.action = na.fail
+    )
+  }
+
+  # Perform AIC search
+  selected_model <- MASS::stepAIC(
+    initial_model,
+    scope = list(
+      lower = lower,
+      upper = upper
+    ),
+    direction = direction,
+    trace = trace
+  )
+  
+  if (model_type == "lm" && anyNA(coef(selected_model))) {
+    warning("Selected lm model has aliased coefficients.")
+  }
+
+  # Store model selection information
+  search_path <- selected_model$anova
+  selected_aic <- AIC(selected_model)
+  selected_formula <- formula(selected_model)
+  selected_terms <- attr(
+    terms(selected_model), "term.labels"
+  )
+
+  # Optionally refit using REML (lme and gls only)
+  if (final_method == "REML" && model_type != "lm") {
+    selected_model <- update(
+      selected_model,
+      method = "REML"
+    )
+  }
+
+  return(list(
+    model = selected_model,
+    model_type = model_type,
+    formula = selected_formula,
+    AIC = selected_aic,
+    search_path = search_path,
+    selected_terms = selected_terms
+  ))
+}
+```
+
+```{r}
+cv_lme_aic <- function(
+    weather_data,
+    outcome,
+    lower,
+    upper,
+    random = NULL,
+    correlation = NULL,
+    weights = NULL,
+    direction = "forward",
+    level = 1,
+    control = lmeControl(),
+    gls_control = glsControl(),
+    final_method = "ML",
+    trace = 0,
+    verbose = TRUE,
+    keep_models = FALSE,
+    checkpoint_file = NULL
+) {
+  cv_start_time <- Sys.time()
+
+  if (!outcome %in% names(weather_data)) {
+    stop("Invalid outcome.")
+  }
+
+  outcome_data <- weather_data[[outcome]]
+  development <- outcome_data$development
+  years <- outcome_data$cv_years
+
+  fold_results <- vector("list", length(years))
+  predictions <- vector("list", length(years))
+  selected_formulas <- vector("list", length(years))
+  search_paths <- vector("list", length(years))
+  models <- vector("list", length(years))
+
+  names(fold_results) <- years
+  names(predictions) <- years
+  names(selected_formulas) <- years
+  names(search_paths) <- years
+  names(models) <- years
+
+  for (i in seq_along(years)) {
+
+    val_year <- years[i]
+
+    if (verbose) {
+      cat(
+        "\nOutcome:", outcome,
+        "| Validation year:", val_year,
+        "| Fold:", i, "of", length(years), "\n"
+      )
+    }
+
+    # Leave one year out
+    train <- development[
+      development$year != val_year, , drop = FALSE
+    ]
+
+    validation <- outcome_data$folds[[as.character(val_year)]]
+
+    # Fit model and conduct AIC search
+    start_time <- Sys.time()
+
+    fit <- fit_aic_model(
+      train = train,
+      lower = lower,
+      upper = upper,
+      random = random,
+      correlation = correlation,
+      weights = weights,
+      direction = direction,
+      control = control,
+      gls_control = gls_control,
+      final_method = final_method,
+      trace = trace
+    )
+
+    # Predict held-out year
+   if (inherits(fit$model, "lme")) {
+
+      pred <- predict(
+        fit$model,
+        newdata = validation,
+        level = level
+      )
+  
+  } 
+    else {
+  
+      pred <- predict(
+        fit$model,
+        newdata = validation
+      )
+  }
+
+    pred <- as.numeric(pred)
+
+    # Do not silently omit failed predictions
+    if (length(pred) != nrow(validation) ||
+        any(!is.finite(pred))) {
+      stop(
+        paste("Invalid predictions for year", val_year)
+      )
+    }
+    
+    if (any(!is.finite(validation$value))) {
+      stop(
+        paste("Invalid observed responses for year", val_year)
+      )
+    }
+
+    errors <- validation$value - pred
+
+    elapsed <- as.numeric(
+      difftime(Sys.time(), start_time, units = "secs")
+    )
+
+    # Store fold-level results
+    fold_results[[i]] <- data.frame(
+      year = val_year,
+      n_train = nrow(train),
+      n_validation = nrow(validation),
+      MSE = mean(errors^2),
+      RMSE = sqrt(mean(errors^2)),
+      MAE = mean(abs(errors)),
+      bias = mean(pred - validation$value),
+      AIC = fit$AIC,
+      n_fixed = if (inherits(fit$model, "lme")) {
+      length(fixef(fit$model))
+    } else {
+      length(coef(fit$model))
+    },
+      model_type = fit$model_type,
+      elapsed_seconds = elapsed
+    )
+
+    # Store individual out-of-sample predictions
+    predictions[[i]] <- data.frame(
+      Airport = validation$Airport,
+      Date = validation$Date,
+      year = validation$year,
+      month = validation$month,
+      day = validation$day,
+      outcome = outcome,
+      observed = validation$value,
+      predicted = pred,
+      error = errors
+    )
+
+    selected_formulas[[i]] <- fit$formula
+    environment(selected_formulas[[i]]) <- globalenv()
+    search_paths[[i]] <- fit$search_path
+
+    if (keep_models) {
+      models[[i]] <- fit$model
+    }
+
+    if (verbose) {
+      cat("Selected model:\n")
+      print(fit$formula)
+      cat("MSE:", mean(errors^2), "\n")
+      cat("Elapsed seconds:", round(elapsed, 1), "\n")
+    }
+    
+    # Save completed folds
+    if (!is.null(checkpoint_file)) {
+
+      saveRDS(
+        list(
+          outcome = outcome,
+          completed_years = years[seq_len(i)],
+          fold_results = fold_results[seq_len(i)],
+          predictions = predictions[seq_len(i)],
+          selected_formulas = selected_formulas[seq_len(i)],
+          search_paths = search_paths[seq_len(i)]
+        ),
+        file = checkpoint_file
+      )
+    }
+  }
+  
+  
+
+  # Combine the results
+  fold_results <- do.call(rbind, fold_results)
+  predictions <- do.call(rbind, predictions)
+
+  rownames(fold_results) <- NULL
+  rownames(predictions) <- NULL
+
+  # Overall CV performance
+  cv_mse <- mean(predictions$error^2)
+  
+  total_elapsed <- difftime(
+  Sys.time(), cv_start_time, units = "mins"
+)
+  
+  cat(
+  "\nCross-validation complete.",
+  "\nOutcome:", outcome,
+  "\nCV MSE:", round(cv_mse, 4),
+  "\nCV RMSE:", round(sqrt(cv_mse), 4),
+  "\nTotal elapsed time:",
+  round(as.numeric(total_elapsed), 2),
+  "minutes\n"
+)
+
+  return(list(
+    outcome = outcome,
+    CV_MSE = cv_mse,
+    CV_RMSE = sqrt(cv_mse),
+    CV_MAE = mean(abs(predictions$error)),
+    mean_annual_MSE = mean(fold_results$MSE),
+    sd_annual_MSE = sd(fold_results$MSE),
+    fold_results = fold_results,
+    predictions = predictions,
+    selected_formulas = selected_formulas,
+    search_paths = search_paths,
+    models = if (keep_models) models else NULL,
+    total_elapsed_minutes = as.numeric(total_elapsed),
+    specification = list(
+      lower = lower,
+      upper = upper,
+      random = random,
+      correlation = correlation,
+      weights = weights,
+      direction = direction,
+      level = level,
+      control = control,
+      gls_control = gls_control,
+      final_method = final_method
+    )
+  ))
+}
+```
+
+
+
+
+```{r}
+persistence_mse <- function(weather_data, outcome) {
+
+  d <- weather_data[[outcome]]$development
+
+  mean((d$value - d$temp_day15)^2)
+}
+
+
+```
+
+
+```{r}
+# error if you naively put mean temp for days 16-20 as mean temp on day 15
+print(persistence_mse(weather_data, "Mean.TemperatureF"))
+
+print(persistence_mse(weather_data, "Min.TemperatureF"))
+
+print(persistence_mse(weather_data, "Max.TemperatureF"))
+```
+
+
+
+```{r}
+make_scope <- function(
+    outcome,
+    n_days = 1,
+    include_min_max = FALSE,
+    airport_fixed = FALSE,
+    month_lower = FALSE,
+    month_upper = TRUE
+) {
+
+  # Validate arguments
+  if (length(n_days) != 1 || is.na(n_days) ||
+      n_days < 1 || n_days > 15 ||
+      n_days != floor(n_days)) {
+    stop("n_days must be an integer between 1 and 15.")
+  }
+
+  # Lower scope must be contained within upper scope
+  if (month_lower && !month_upper) {
+    stop("month_upper must be TRUE if month_lower is TRUE.")
+  }
+
+  # Mandatory predictors
+  mandatory <- c(
+    "horizon",
+    "temp_day15"
+  )
+
+  # Optionally require month
+  if (month_lower) {
+    mandatory <- c(mandatory, "month")
+  }
+
+  # Optionally include airport fixed effects
+  if (airport_fixed) {
+    mandatory <- c(mandatory, "Airport")
+  }
+
+  # Historical days to consider
+  days <- seq(16 - n_days, 15)
+
+  # Candidate quantitative variables
+  variables <- c(
+    "Mean.TemperatureF",
+    "Mean.Humidity",
+    "Mean.Sea.Level.PressureIn",
+    "Mean.VisibilityMiles",
+    "Mean.Wind.SpeedMPH",
+    "PrecipitationIn",
+    "CloudCover",
+    "MeanDew.PointF"
+  )
+
+  # Optionally include min and max temperatures
+  if (include_min_max) {
+    variables <- c(
+      variables,
+      "Min.TemperatureF",
+      "Max.TemperatureF"
+    )
+  }
+
+  # Construct candidate predictor names
+  candidates <- unlist(
+    lapply(days, function(d) {
+      paste0(variables, "_day", d)
+    }),
+    use.names = FALSE
+  )
+
+  # Remove redundant day-15 temperature predictor
+  candidates <- setdiff(
+    candidates,
+    paste0(outcome, "_day15")
+  )
+
+  # Optionally allow month as a candidate predictor
+  if (month_upper && !month_lower) {
+    candidates <- c("month", candidates)
+  }
+
+  # Construct lower and upper formulas
+  list(
+    lower = reformulate(
+      mandatory,
+      response = "value"
+    ),
+    upper = reformulate(
+      c(mandatory, candidates),
+      response = "value"
+    )
+  )
+}
+```
+
+```{r}
+cv_all_outcomes <- function(
+    weather_data,
+    model_name,
+    n_days = 1,
+    include_min_max = FALSE,
+    airport_fixed = FALSE,
+    month_lower = FALSE,
+    month_upper = TRUE,
+    random = NULL,
+    correlation = NULL,
+    weights = NULL,
+    direction = "forward",
+    level = 1,
+    control = lmeControl(),
+    gls_control = glsControl(),
+    final_method = "ML",
+    trace = 0,
+    verbose = FALSE,
+    keep_models = FALSE,
+    checkpoint = FALSE,
+    save_dir = "result_files/",
+    outcomes = c(
+      "Min.TemperatureF",
+      "Mean.TemperatureF",
+      "Max.TemperatureF"
+    )
+) {
+
+  start_time <- Sys.time()
+
+  # Create output directory if needed
+  dir.create(save_dir, recursive = TRUE, showWarnings = FALSE)
+
+  # Initialize results list
+  results <- setNames(
+    vector("list", length(outcomes)),
+    outcomes
+  )
+
+  for (outcome in outcomes) {
+
+    # Short outcome name for filenames
+    outcome_short <- tolower(sub("\\.TemperatureF$", "", outcome))
+
+    # Construct filename
+    file_prefix <- paste0(
+      "cv_", outcome_short, "_", model_name,
+      "_", n_days, "_days"
+    )
+
+    filename <- file.path(
+      save_dir,
+      paste0(file_prefix, ".rds")
+    )
+
+    checkpoint_file <- if (checkpoint) {
+      file.path(
+        save_dir,
+        paste0(file_prefix, "_checkpoint.rds")
+      )
+    } else {
+      NULL
+    }
+
+    cat(
+      "\n========================================\n",
+      "Outcome: ", outcome, "\n",
+      "Model: ", model_name, "\n",
+      "Historical days: ", n_days, "\n",
+      "========================================\n",
+      sep = ""
+    )
+
+    # Construct outcome-specific scope
+    scope <- make_scope(
+      outcome = outcome,
+      n_days = n_days,
+      include_min_max = include_min_max,
+      airport_fixed = airport_fixed,
+      month_lower = month_lower,
+      month_upper = month_upper
+    )
+
+    # Run cross-validation
+    cv_result <- cv_lme_aic(
+      weather_data = weather_data,
+      outcome = outcome,
+      lower = scope$lower,
+      upper = scope$upper,
+      random = random,
+      correlation = correlation,
+      weights = weights,
+      direction = direction,
+      level = level,
+      control = control,
+      gls_control = gls_control,
+      final_method = final_method,
+      trace = trace,
+      verbose = verbose,
+      keep_models = keep_models,
+      checkpoint_file = checkpoint_file
+    )
+
+    # Store scope settings for future reference
+    cv_result$scope_settings <- list(
+      n_days = n_days,
+      include_min_max = include_min_max,
+      airport_fixed = airport_fixed,
+      month_lower = month_lower,
+      month_upper = month_upper
+    )
+
+    cv_result$model_name <- model_name
+
+    # Save immediately after completing each outcome
+    saveRDS(cv_result, filename)
+
+    cat("\nResults saved to:", filename, "\n")
+
+    # Store in results list
+    results[[outcome]] <- cv_result
+  }
+
+  # Total elapsed time across all outcomes
+  total_elapsed <- as.numeric(
+    difftime(Sys.time(), start_time, units = "mins")
+  )
+
+  # Summarize results
+  comparison <- do.call(
+    rbind,
+    lapply(outcomes, function(outcome) {
+
+      x <- results[[outcome]]
+
+      data.frame(
+        outcome = outcome,
+        model = model_name,
+        n_days = n_days,
+        MSE = x$CV_MSE,
+        RMSE = x$CV_RMSE,
+        MAE = x$CV_MAE,
+        elapsed_minutes = x$total_elapsed_minutes
+      )
+    })
+  )
+
+  rownames(comparison) <- NULL
+
+  cat("\n========================================\n")
+  cat("All outcomes completed.\n\n")
+
+  print(comparison)
+
+  cat(
+    "\nTotal elapsed time:",
+    round(total_elapsed, 2),
+    "minutes\n"
+  )
+
+  return(list(
+    results = results,
+    comparison = comparison,
+    total_elapsed_minutes = total_elapsed
+  ))
+}
+```
+
+```{r}
+evaluate_final_model <- function(
+    weather_data,
+    fit,
+    dataset = "test"
+) {
+
+  dataset <- match.arg(dataset, c("development", "test"))
+
+  outcome <- fit$outcome
+
+  # Extract selected dataset
+  d <- weather_data[[outcome]][[dataset]]
+
+  # Generate predictions
+  if (inherits(fit$model, "lme")) {
+
+    pred <- predict(
+      fit$model,
+      newdata = d,
+      level = fit$level
+    )
+
+  } else {
+
+    pred <- predict(
+      fit$model,
+      newdata = d
+    )
+  }
+
+  pred <- as.numeric(pred)
+
+  # Check for invalid predictions or responses
+  if (length(pred) != nrow(d) ||
+      any(!is.finite(pred)) ||
+      any(!is.finite(d$value))) {
+    stop("Invalid predictions or responses.")
+  }
+
+  # Calculate prediction errors
+  errors <- d$value - pred
+
+  return(list(
+    outcome = outcome,
+    dataset = dataset,
+    n = nrow(d),
+    MSE = mean(errors^2),
+    RMSE = sqrt(mean(errors^2)),
+    MAE = mean(abs(errors)),
+    bias = mean(pred - d$value),
+
+    predictions = data.frame(
+      Airport = d$Airport,
+      Date = d$Date,
+      year = d$year,
+      month = d$month,
+      day = d$day,
+      outcome = outcome,
+      observed = d$value,
+      predicted = pred,
+      error = errors
+    )
+  ))
+}
+```
+
+
+```{r}
+fit_final_all_outcomes <- function(
+    weather_data,
+    model_name,
+    n_days = 1,
+    include_min_max = FALSE,
+    airport_fixed = FALSE,
+    month_lower = FALSE,
+    month_upper = TRUE,
+    random = NULL,
+    correlation = NULL,
+    weights = NULL,
+    direction = "forward",
+    level = 1,
+    control = lmeControl(),
+    gls_control = glsControl(),
+    final_method = "ML",
+    trace = 0,
+    save_dir = ".",
+    evaluate_test = FALSE,
+    outcomes = c(
+      "Min.TemperatureF",
+      "Mean.TemperatureF",
+      "Max.TemperatureF"
+    )
+) {
+
+  start_time <- Sys.time()
+
+  dir.create(save_dir, recursive = TRUE, showWarnings = FALSE)
+
+  results <- setNames(
+    vector("list", length(outcomes)),
+    outcomes
+  )
+
+  for (outcome in outcomes) {
+
+    outcome_start_time <- Sys.time()
+
+    cat("\n========================================\n")
+    cat("Outcome:", outcome, "\n")
+    cat("Model:", model_name, "\n")
+    cat("Historical days:", n_days, "\n")
+    cat("========================================\n")
+
+    # Construct outcome-specific scope
+    scope <- make_scope(
+      outcome = outcome,
+      n_days = n_days,
+      include_min_max = include_min_max,
+      airport_fixed = airport_fixed,
+      month_lower = month_lower,
+      month_upper = month_upper
+    )
+
+    # Use the entire development dataset
+    train <- weather_data[[outcome]]$development
+
+    # Fit model and perform AIC selection
+    fit <- fit_aic_model(
+      train = train,
+      lower = scope$lower,
+      upper = scope$upper,
+      random = random,
+      correlation = correlation,
+      weights = weights,
+      direction = direction,
+      control = control,
+      gls_control = gls_control,
+      final_method = final_method,
+      trace = trace
+    )
+
+    # Store model information
+    fit$outcome <- outcome
+    fit$model_name <- model_name
+    fit$level <- level
+    fit$n_train <- nrow(train)
+
+    fit$scope_settings <- list(
+      n_days = n_days,
+      include_min_max = include_min_max,
+      airport_fixed = airport_fixed,
+      month_lower = month_lower,
+      month_upper = month_upper
+    )
+
+    # Optionally evaluate on independent test set
+    if (evaluate_test) {
+
+      test <- weather_data[[outcome]]$test
+
+      if (inherits(fit$model, "lme")) {
+
+        pred <- predict(
+          fit$model,
+          newdata = test,
+          level = level
+        )
+
+      } else {
+
+        pred <- predict(
+          fit$model,
+          newdata = test
+        )
+      }
+
+      pred <- as.numeric(pred)
+
+      if (length(pred) != nrow(test) ||
+          any(!is.finite(pred)) ||
+          any(!is.finite(test$value))) {
+        stop("Invalid test predictions or responses.")
+      }
+
+      errors <- test$value - pred
+
+      fit$test_MSE <- mean(errors^2)
+      fit$test_RMSE <- sqrt(mean(errors^2))
+      fit$test_MAE <- mean(abs(errors))
+
+      fit$test_predictions <- data.frame(
+        Airport = test$Airport,
+        Date = test$Date,
+        year = test$year,
+        month = test$month,
+        day = test$day,
+        outcome = outcome,
+        observed = test$value,
+        predicted = pred,
+        error = errors
+      )
+    }
+
+    fit$elapsed_minutes <- as.numeric(
+      difftime(
+        Sys.time(),
+        outcome_start_time,
+        units = "mins"
+      )
+    )
+
+    # Construct filename
+    outcome_short <- tolower(
+      sub("\\.TemperatureF$", "", outcome)
+    )
+
+    filename <- file.path(
+      save_dir,
+      paste0(
+        "final_", outcome_short, "_", model_name,
+        "_", n_days, "_days.rds"
+      )
+    )
+
+    # Save immediately after fitting each outcome
+    saveRDS(fit, filename)
+
+    results[[outcome]] <- fit
+
+    cat("\nSelected formula:\n")
+    print(fit$formula)
+
+    cat("AIC:", fit$AIC, "\n")
+
+    if (evaluate_test) {
+      cat("Test MSE:", fit$test_MSE, "\n")
+      cat("Test RMSE:", fit$test_RMSE, "\n")
+    }
+
+    cat("Elapsed minutes:", fit$elapsed_minutes, "\n")
+    cat("Results saved to:", filename, "\n")
+  }
+
+  total_elapsed <- as.numeric(
+    difftime(Sys.time(), start_time, units = "mins")
+  )
+
+  cat(
+    "\nAll outcomes completed.",
+    "\nTotal elapsed time:", round(total_elapsed, 2),
+    "minutes\n"
+  )
+
+  return(results)
+}
+```
+
+
+```{r}
+fit_final_from_cv <- function(
+    weather_data,
+    cv_result,
+    trace = 0
+) {
+
+  outcome <- cv_result$outcome
+  spec <- cv_result$specification
+
+  train <- weather_data[[outcome]]$development
+
+  fit <- fit_aic_model(
+    train = train,
+    lower = spec$lower,
+    upper = spec$upper,
+    random = spec$random,
+    correlation = spec$correlation,
+    weights = spec$weights,
+    direction = spec$direction,
+    control = spec$control,
+    gls_control = spec$gls_control,
+    final_method = spec$final_method,
+    trace = trace
+  )
+
+  fit$outcome <- outcome
+  fit$level <- spec$level
+  fit$specification <- spec
+  fit$CV_MSE <- cv_result$CV_MSE
+  fit$CV_RMSE <- cv_result$CV_RMSE
+
+  return(fit)
+}
+```
+
+
+
+
+
+## OLS
+
+### No airport fixed effects
+
+
+
+
+
+
+```{r}
+ols_no_fixed_airport_results <- cv_all_outcomes(weather_data,
+                                                model_name = 'ols_no_fixed_airport_effect',
+                                                n_days=3,
+                                                include_min_max=FALSE,
+                                                airport_fixed=FALSE,
+                                                month_lower = FALSE,
+                                                month_upper=TRUE,
+                                                random=NULL,
+                                                correlation=NULL,
+                                                weights=NULL,
+                                                direction='forward',
+                                                level = 1
+                                                )
+```
+
+
+
+### Airport fixed effects
+
+
+
+
+```{r}
+ols_fixed_airport_results <- cv_all_outcomes(weather_data,
+                                                model_name = 'ols_fixed_airport_effect',
+                                                n_days=3,
+                                                include_min_max=FALSE,
+                                                airport_fixed=TRUE,
+                                                month_lower = FALSE,
+                                                month_upper=TRUE,
+                                                random=NULL,
+                                                correlation=NULL,
+                                                weights=NULL,
+                                                direction='forward',
+                                                level = 1
+                                                )
+```
+
+
+## GLS with AR(1) errors
+
+
+```{r}
+gls_fixed_airport_results <- cv_all_outcomes(weather_data,
+                                                model_name = 'gls_ar1_fixed_airport_effect',
+                                                n_days=3,
+                                                include_min_max=FALSE,
+                                                airport_fixed=TRUE,
+                                                month_lower = FALSE,
+                                                month_upper=TRUE,
+                                                random=NULL,
+                                                correlation = corAR1(form = ~ day | AirportMonthYear),
+                                                weights=NULL,
+                                                direction='forward',
+                                                level = 1
+                                                )
+```
+
+
+```{r}
+preds <- gls_fixed_airport_results$results[["Mean.TemperatureF"]]$predictions
+aggregate(error^2 ~ day, data = preds, FUN = mean)
+```
+
+
+
+
+```{r}
+preds <- gls_fixed_airport_results$results[["Mean.TemperatureF"]]$predictions
+aggregate(error^2 ~ day, data = preds, FUN = mean)
+```
+
+
+
+```{r}
+preds <- gls_fixed_airport_results$results[["Mean.TemperatureF"]]$predictions
+aggregate(error^2 ~ Airport, data = preds, FUN = mean)
+```
+
+```{r}
+final_gls_ar1_mean <- fit_final_from_cv(weather_data, gls_fixed_airport_results$results[["Mean.TemperatureF"]])
+```
+
+```{r}
+final_gls_ar1_min <- fit_final_from_cv(weather_data, gls_fixed_airport_results$results[["Min.TemperatureF"]])
+```
+
+
+```{r}
+final_gls_ar1_max <- fit_final_from_cv(weather_data, gls_fixed_airport_results$results[["Max.TemperatureF"]])
+```
+
+```{r}
+final_gls_ar1_max <- readRDS("result_files/cv_max_gls_ar1_fixed_airport_effect_3_days.rds")
+final_gls_ar1_mean <- readRDS("result_files/cv_mean_gls_ar1_fixed_airport_effect_3_days.rds")
+final_gls_ar1_min <- readRDS("result_files/cv_min_gls_ar1_fixed_airport_effect_3_days.rds")
+```
+
+```{r}
+final_gls_ar1_max
+```
+
+
+
+```{r}
+final_gls_ar1_mean_evals_development <- evaluate_final_model(weather_data, final_gls_ar1_mean, dataset = 'development')
+final_gls_ar1_mean_evals_test <- evaluate_final_model(weather_data, final_gls_ar1_mean, dataset = 'test')
+```
+
+```{r}
+final_gls_ar1_min_evals_development <- evaluate_final_model(weather_data, final_gls_ar1_min, dataset = 'development')
+final_gls_ar1_min_evals_test <- evaluate_final_model(weather_data, final_gls_ar1_min, dataset = 'test')
+```
+
+```{r}
+final_gls_ar1_max_evals_development <- evaluate_final_model(weather_data, final_gls_ar1_max, dataset = 'development')
+final_gls_ar1_max_evals_test <- evaluate_final_model(weather_data, final_gls_ar1_max, dataset = 'test')
+```
+
+```{r}
+print(final_gls_ar1_mean_evals_development$MSE)
+print(aggregate(
+  error^2 ~ day,
+  data = final_gls_ar1_mean_evals_development$predictions,
+  FUN = mean
+))
+```
+
+
+```{r}
+print(final_gls_ar1_mean_evals_test$MSE)
+print(aggregate(
+  error^2 ~ day,
+  data = final_gls_ar1_mean_evals_test$predictions,
+  FUN = mean
+))
+```
+
+
+```{r}
+print(final_gls_ar1_min_evals_development$MSE)
+print(aggregate(
+  error^2 ~ day,
+  data = final_gls_ar1_min_evals_development$predictions,
+  FUN = mean
+))
+```
+
+
+
+```{r}
+print(final_gls_ar1_max_evals_development$MSE)
+print(aggregate(
+  error^2 ~ day,
+  data = final_gls_ar1_max_evals_development$predictions,
+  FUN = mean
+))
+```
+
+
+## Random Airport Effects, without AR(1)
+
+
+```{r}
+lme_random_airport_results <- cv_all_outcomes(weather_data,
+                                                model_name = 'lme_random_airport_effect',
+                                                n_days=3,
+                                                include_min_max=FALSE,
+                                                airport_fixed=FALSE,
+                                                month_lower = FALSE,
+                                                month_upper=TRUE,
+                                                random = ~ 1 | Airport,
+                                                correlation = NULL,
+                                                weights=NULL,
+                                                direction='forward',
+                                                level = 1
+                                                )
+```
+
+
+
+## Random Airport Effects with AR(1) errors
+
+```{r}
+lme_ar1_random_airport_results <- cv_all_outcomes(weather_data,
+                                                model_name = 'lme_ar1_random_airport_effect',
+                                                n_days=3,
+                                                include_min_max=FALSE,
+                                                airport_fixed=FALSE,
+                                                month_lower = FALSE,
+                                                month_upper=TRUE,
+                                                random = ~ 1 | Airport,
+                                               correlation = corAR1(form = ~ day | Airport/AirportMonthYear),
+                                                weights=NULL,
+                                                direction='forward',
+                                                level = 1
+                                                )
+```
+
+
+## Random AirportMonthYear effects without AR(1) errors
+
+
+
+```{r}
+lme_random_airportmonthyear_results <- cv_all_outcomes(weather_data,
+                                                model_name = 'lme_random_airportmonthyear_effect',
+                                                n_days=3,
+                                                include_min_max=FALSE,
+                                                airport_fixed=FALSE,
+                                                month_lower = FALSE,
+                                                month_upper=TRUE,
+                                                random = ~ 1 | AirportMonthYear,
+                                               correlation = NULL,
+                                                weights=NULL,
+                                                direction='forward',
+                                                level = 1
+                                                )
+```
+
+
+## Random AiportMonthYear effects with AR(1) errors
+
+```{r}
+lme_ar1_random_airportmonthyear_results <- cv_all_outcomes(weather_data,
+                                                model_name = 'lme_ar1_random_airportmonthyear_effect',
+                                                n_days=3,
+                                                include_min_max=FALSE,
+                                                airport_fixed=FALSE,
+                                                month_lower = FALSE,
+                                                month_upper=TRUE,
+                                                random = ~ 1 | AirportMonthYear,
+                                                correlation = corAR1(form = ~ day | AirportMonthYear),
+                                                weights=NULL,
+                                                direction='forward',
+                                                level = 0
+                                                )
+```
+
+
+
+
+
+
+
+
