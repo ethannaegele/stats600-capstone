@@ -1,0 +1,1143 @@
+---
+title: "STATS600_base_ridge"
+author: "Talia Duffy, taliagd"
+date: "2026-12-02"
+output: html_document
+---
+
+## 1. Setup and notes
+
+Overall notes / things we should think about expanding upon: 
+
+... (addressed)
+
+
+```{r setup, message=FALSE}
+library(tidyverse)
+library(lubridate)
+library(glmnet)
+
+load("weather.rda")
+
+airports = c("ABQ", "ATL", "BOS", "DEN", "DFW", "DLH", "DTW",
+             "EYW", "IAD", "LAN", "LAX", "SEA", "SFO", "SLC", "TVC") # keeping these 15 airports only
+response_cols = c("Mean.TemperatureF", "delta_min", "delta_plus") # names of my response columns.
+max_k = 15 # how far back in the past are we lagging predictors? 
+horizons = 1:5 # how many days in the future are we predicting / how many sets of 3 models do we want? 
+lambda_grid = 10^seq(2, -4, length.out = 35) # common ridge lambda grid
+ridge_thresh = 1e-6 # less strict convergence tolerance; maybe change later
+ridge_maxit = 1000000 # keep a generous safety limit
+run_nested_cv = TRUE # FALSE if we only want preliminary CV and final fits; 
+#just controls how much of this code we're running.
+
+# TRUE: train on all eligible daily forecast origins; creates the "rolling window." 
+# FALSE: train only on day 15 of each month; more like what Ethan was doing. 
+# Validation always uses day 15 only -- mimics actual task given to us for the project
+train_all_days = TRUE
+```
+
+## 2. Data cleaning and preparation
+
+```{r clean-data}
+dates = as.Date(rownames(weather))
+stopifnot(!anyNA(dates), all(diff(dates) == 1)) # making sure all dates are present.
+
+airport_list = list()
+event_types = c("Fog", "Rain", "Snow", "Thunderstorm", "Hail", "Tornado") # unique event types in the event column
+
+for(airport in airports) { # extract information airport by airport
+  current_df = weather[, startsWith(colnames(weather), paste0(airport, "_")), drop = FALSE]
+  colnames(current_df) = sub(paste0("^", airport, "_"), "", colnames(current_df))
+  
+  current_df$Max.Gust.SpeedMPH = ifelse( # replace missing max gust speed with mean wind speed.
+    is.na(current_df$Max.Gust.SpeedMPH),
+    current_df$Mean.Wind.SpeedMPH,
+    current_df$Max.Gust.SpeedMPH
+  )
+  # Change "T" in precipitation inches to 0, since "T" stands for "trace amounts." Convert column to numeric.
+  current_df$PrecipitationIn = as.character(current_df$PrecipitationIn)
+  current_df$PrecipitationIn = ifelse(current_df$PrecipitationIn == "T", "0", current_df$PrecipitationIn)
+  
+  events = as.character(current_df$Events) # Encoding events indicators, keeping empty cells as "no event" category
+  events = trimws(as.character(current_df$Events))
+
+  events[!is.na(events) & events == ""] = "None" # Adding none event type if no event is listed.
+  
+  current_df$Events = NULL
+  
+  for(event in event_types) {
+    current_df[[paste0("Events_", event)]] = as.numeric(
+      grepl(event, events, fixed = TRUE)
+    )
+  }
+  remaining_events = gsub(
+    paste(c(event_types, "None"), collapse = "|"),
+    "",
+    events
+  )
+  current_df$Events_Other = as.numeric(
+    grepl("[[:alpha:]]", remaining_events)
+  )
+  current_df$Events_Missing = as.numeric(is.na(events))
+  current_df$Events_None = as.numeric(
+    !is.na(events) & events == "None"
+  ) 
+  
+  # Convert numeric weather columns safely, including factors.
+  current_df = current_df |>
+    mutate(across(everything(), ~as.numeric(as.character(.x))))
+  
+  current_df$delta_min = current_df$Mean.TemperatureF - current_df$Min.TemperatureF # Calculating adjusted responses
+  current_df$delta_plus = current_df$Max.TemperatureF - current_df$Mean.TemperatureF
+  current_df$date = dates
+  current_df$airport = airport
+  airport_list[[airport]] = current_df
+}
+
+weather_long = bind_rows(airport_list) |> # Put all airports together in the same dataset.
+  arrange(airport, date)
+
+# note that we are keeping original responses as predictors; previous / lagged deltas are redundant and removed.
+
+predictor_cols = setdiff(colnames(weather_long), c("airport", "date", "delta_min", "delta_plus"))
+years = sort(unique(year(weather_long$date)))
+stopifnot(length(years) == 10)
+```
+
+```{r check-missing}
+missing_df = data.frame( # looking at missing data by column
+  predictor = predictor_cols,
+  n_missing = colSums(is.na(weather_long[,predictor_cols])),
+  prop_missing = colMeans(is.na(weather_long[,predictor_cols]))
+)
+
+missing_df |>
+  arrange(desc(prop_missing))
+```
+
+```{r variance-precheck}
+weather_long |> # variance of our outcomes before changing outliers to NA
+  summarise(
+    var_mean = var(Mean.TemperatureF, na.rm = TRUE),
+    var_min = var(Min.TemperatureF, na.rm = TRUE),
+    var_max = var(Max.TemperatureF, na.rm = TRUE),
+    var_delta_min = var(delta_min, na.rm = TRUE),
+    var_delta_plus = var(delta_plus, na.rm = TRUE)
+  )
+```
+
+```{r exploring-outliers}
+
+temp_cols = c( # check for outliers
+  "Max.TemperatureF",
+  "Mean.TemperatureF",
+  "Min.TemperatureF"
+)
+
+temp_outliers = weather_long |> # we see some extreme outliers
+  filter(
+    if_any(all_of(temp_cols), ~.x > 150 | .x < -100)
+  ) |>
+  select(airport, date, all_of(temp_cols), delta_min, delta_plus)
+
+temp_outliers # first output / view outliers
+
+weather_long |> # summary statistics for our outputs and transformed outputs
+  select(all_of(temp_cols), delta_min, delta_plus) |>
+  summary()
+
+weather_long |> # Box plots help us visualize issues with outliers
+  pivot_longer(
+    cols = all_of(c(temp_cols, "delta_min", "delta_plus")),
+    names_to = "response",
+    values_to = "value"
+  ) |>
+  ggplot(
+    aes(x = airport, y = value)
+  ) +
+  geom_boxplot() +
+  facet_wrap(~response, scales = "free_y") +
+  theme_bw()
+
+# Change these extreme temperatures to NAs; the model will account for NAs while training. 
+weather_long = weather_long |> 
+  mutate(
+    across(
+      all_of(temp_cols),
+      ~ifelse(.x > 150 | .x < -100, NA_real_, .x)
+    )
+  )
+
+# recalculate deltas after removing outliers
+weather_long$delta_min = weather_long$Mean.TemperatureF - weather_long$Min.TemperatureF
+
+weather_long$delta_plus = weather_long$Max.TemperatureF - weather_long$Mean.TemperatureF
+
+
+# Another thing to look for: messed up temp ordering on the same day
+temp_inconsistent = weather_long |> 
+  filter(
+    Max.TemperatureF < Mean.TemperatureF |
+    Mean.TemperatureF < Min.TemperatureF
+  ) |>
+  select(airport, date, all_of(temp_cols), delta_min, delta_plus)
+
+temp_inconsistent
+
+# fix inconsistent temperatures -- replace all 3 with NA because we don't know which one is wrong.
+weather_long = weather_long |> 
+  mutate(
+    inconsistent = coalesce(
+      Max.TemperatureF < Mean.TemperatureF, FALSE
+    ) |
+      coalesce(
+        Mean.TemperatureF < Min.TemperatureF, FALSE
+      )
+  ) |>
+  mutate(
+    across(
+      all_of(temp_cols),
+      ~ifelse(inconsistent, NA_real_, .x)
+    )
+  ) |>
+  select(-inconsistent)
+
+# recalculate deltas again.
+
+weather_long$delta_min = weather_long$Mean.TemperatureF - weather_long$Min.TemperatureF
+
+weather_long$delta_plus = weather_long$Max.TemperatureF - weather_long$Mean.TemperatureF
+
+sum(weather_long$delta_min < 0, na.rm = TRUE) # ensuring all observed deltas are nonnegative now. 
+sum(weather_long$delta_plus < 0, na.rm = TRUE)
+stopifnot(all(weather_long$delta_min >= 0, na.rm = TRUE),
+          all(weather_long$delta_plus >= 0, na.rm = TRUE))
+```
+
+### Lagged predictor construction
+
+```{r lagged-data}
+
+# Create max_k (currently set to 15) versions of every candidate weather predictor, including min/mean/max
+# temperatures. Each row's date is the "forecast origin" t.
+# prev_1 = day t (current day); prev_2 = day t-1; prev_k = day t-(k-1), lagged predictors.
+# All five horizon responses are moved forward to day t+h -- "target dates." 
+# The historical window and target remain in the same calendar year -- on January 1st, we don't use days in December as predictors, for example. This is necessary because of the way we do leave-one-year-out-CV.
+
+stopifnot(max_k >= 1, max_k <= 15) # only days 1-15 are available in validation
+
+weather_lagged = weather_long |>
+  group_by(airport) |>
+  arrange(date, .by_group = TRUE)
+
+for(k in 1:max_k) { # max_k tells us how far back we are lagging for each day.
+  weather_lagged = weather_lagged |>
+    mutate(across(all_of(predictor_cols),
+                  ~dplyr::lag(.x, n = k-1L),
+                  .names = paste0("{.col}_prev_", k)))
+}
+
+lagged_cols = unlist(lapply(1:max_k, function(k) paste0(predictor_cols, "_prev_", k)), use.names = FALSE)
+
+# Separate into 5 datasets, one for each horizon / "target date." 
+
+model_data = list()
+for(h in horizons) {
+  temp_df = weather_lagged |>
+    mutate(target_date = dplyr::lead(date, n = h),
+           across(all_of(c(response_cols, "Max.TemperatureF", "Min.TemperatureF")),
+                  ~dplyr::lead(.x, n = h))) |>
+    ungroup() |>
+    filter(!is.na(target_date),
+           year(date - (max_k-1L)) == year(date),
+           year(target_date) == year(date)) |>
+    mutate(year = year(date),
+           month = month(target_date),
+           validation = day(date) == 15L) |>
+    select(airport, date, target_date, year, month, validation,
+           all_of(response_cols), Max.TemperatureF, Min.TemperatureF,
+           all_of(lagged_cols))
+  model_data[[h]] = temp_df
+}
+
+# Showing an example, here is a small subset of the columns to see what data looks like now.
+model_data[[1]] |>
+  filter(validation) |>
+  select(airport, date, target_date, Mean.TemperatureF,
+         Mean.TemperatureF_prev_1,
+         all_of(paste0("Mean.TemperatureF_prev_", max_k))) |>
+  head()
+```
+
+## 3. Model specification and design matrix
+
+For each horizon and response, fit a ridge regression. 
+We have airport intercepts / fixed effects and airport-specific sine/cosine terms (interactions) to model seasonality at each airport; these are unpenalized.
+
+All lagged weather variables are penalized, including lagged min/mean/max responses / temperatures; 
+Recall that lagged deltas are excluded from the model. 
+
+Model is linear in the coefficients, even though the seasonal predictors are nonlinear functions of the target date; 
+Each airport has an intercept and two seasonal parameters (sine coefficient, and cosine coefficient). 
+With 15 airports this gives 45 parameters including the overall intercept. The seasonal component is a conditional baseline, estimated jointly with weather effects.
+
+```{r design-matrix}
+make_x = function(df, airport_levels = airports, weather_cols = lagged_cols) { # make predictor matrix
+  stopifnot(all(df$airport %in% airport_levels),
+            !anyNA(df$target_date),
+            all(weather_cols %in% names(df)))
+
+  # Create 15 airport indicators, in a fixed order.
+  airport_x = outer(as.character(df$airport), airport_levels, `==`) * 1
+  colnames(airport_x) = paste0("airport_", airport_levels)
+
+  # Use the target dates for seasonality predictor, because these are the days we are predicting.
+  day_of_year = yday(df$target_date)
+  sin_year = sin(2*pi*day_of_year/365.25)
+  cos_year = cos(2*pi*day_of_year/365.25)
+
+  # Interact both seasonal terms with each airport.
+  sin_x = airport_x * sin_year
+  cos_x = airport_x * cos_year
+  colnames(sin_x) = paste0("sin_", airport_levels)
+  colnames(cos_x) = paste0("cos_", airport_levels)
+
+  # glmnet includes the overall intercept automatically.
+  airport_x = airport_x[, -1, drop = FALSE]
+  weather_x = as.matrix(df[, weather_cols, drop = FALSE])
+
+  cbind(airport_x, sin_x, cos_x, weather_x)
+}
+
+# Ok, so in summary, that made a column for each airport, a column for each airport's sine and cosine seasonality predictors, and a column for all lagged weather predictors.
+
+# Some helper functions...
+
+# 0 = unpenalized; 1 = ridge penalty (glmnet internally rescales these factors).
+make_penalty = function(x) {
+  as.numeric(colnames(x) %in% lagged_cols) # lagged columns are the only ones we are penalizing.
+}
+
+is_delta = function(response) { # so we can do different things like log transform with deltas
+  response %in% c("delta_min", "delta_plus")
+}
+```
+
+### Notes on keeping delta positive
+
+Exponentiating a fitted log delta guarantees a positive prediction, so no prediction truncation is needed. We would also have to make a small modeling approximation for zeros, ie, set any 0 deltas to 0.1 or something (and any positive values smaller than the floor). 
+
+However, because the prediction objective is squared error in degrees F, if we exponentiate after fitting, we might not have estimated the conditional arithmetic mean. Specifically,
+
+E[exp(Y) | X] \neq exp(E[Y|X])
+
+But we want to minimize MSPE on the original temperature scale. This is why truncating is "better," or, at least, simpler; when I was exploring using a log-transform, I saw that we'd have to do some sort of "smearing" thing to account for this difference that seemed way outside the scope of the course. So I decided that we should avoid this and just do truncating. It also would reduce computation time I think.
+
+## 4. Fitting one ridge path
+
+We want one function for fitting ridge, to be used in the preliminary CV, nested CV, and final fits, so the
+model-building procedure is consistent. All imputations are computed from the rows used for fitting only. We keep original observed responses for evaluation (ie, we do not evaluate on deltas, but on min/mean/max).
+
+```{r ridge-helpers}
+# Identify the appropriate training rows for the requested years and response.
+training_idx = function(df, training_years, response) {
+  which(df$year %in% training_years &
+          (train_all_days | df$validation) &
+          is.finite(df[[response]]))
+}
+
+# Fit an entire ridge path on one training set.
+# test_idx can contain one or more held-out years, or integer(0) for final fits.
+# keep_model = TRUE stores all training medians for later forecasting. This avoids unecessary re-computation.
+fit_ridge_path = function(df, x, response, training_years,
+                          test_idx = integer(0), keep_model = FALSE,
+                          grid = lambda_grid) {
+  train_idx = training_idx(df, training_years, response)
+  stopifnot(length(train_idx) > 0, !any(train_idx %in% test_idx))
+
+  x_train = x[train_idx, , drop = FALSE]
+  x_test = x[test_idx, , drop = FALSE]
+  y_train = df[[response]][train_idx]
+  penalty_factor = make_penalty(x)
+
+  
+  # Impute any missing values / NAs with medians of the current training set. This avoids data leakage.
+  # The seasonal columns have no missing values; only need to impute NAs for some weather columns
+  # For CV, skip median calculations on columns that have no missing entries.
+  # For final models, save every weather median for future missing values.
+  medians = setNames(rep(NA_real_, ncol(x)), colnames(x))
+  for(j in which(penalty_factor == 1)) {
+    bad_train = !is.finite(x_train[, j])
+    bad_test = !is.finite(x_test[, j])
+    if(keep_model | any(bad_train) | any(bad_test)) {
+      valid = x_train[!bad_train, j]
+      medians[j] = if(length(valid) > 0) median(valid) else 0
+      x_train[bad_train, j] = medians[j]
+      x_test[bad_test, j] = medians[j]
+    }
+  }
+  
+  fit = glmnet( # glmnet fits ridge. alpha = 0 is the ridge penalty. 
+    x = x_train, y = y_train,
+    alpha = 0, family = "gaussian", lambda = grid,
+    penalty.factor = penalty_factor,
+    standardize = TRUE, intercept = TRUE, # standardize coefficients
+    thresh = ridge_thresh, maxit = ridge_maxit
+  )
+
+  # Prevent silent use of an incomplete lambda path after convergence problems.
+  if(length(fit$lambda) != length(grid) ||
+     !isTRUE(all.equal(as.numeric(fit$lambda), as.numeric(grid)))) {
+    stop("Incomplete or different ridge path: inspect lambda grid/convergence.")
+  }
+
+  # Prediction matrix: rows = test observations, columns = lambdas. Use this to select optimal lambda.
+  preds = matrix(numeric(0), nrow = 0, ncol = length(grid))
+  if(length(test_idx) > 0) {
+    preds = as.matrix(predict(fit, newx = x_test, s = grid))
+    if(is_delta(response)) {
+      preds = pmax(preds, 0)
+    }
+    stopifnot(all(is.finite(preds)))
+  }
+
+  result = list(preds = preds)
+  if(keep_model) {
+    result$fit = fit
+    result$medians = medians
+    result$response = response
+    result$airport_levels = airports
+    result$weather_cols = lagged_cols
+    result$design_cols = colnames(x)
+  }
+  result
+}
+
+# Sum of squared errors for every lambda, on the ORIGINAL response scale (min / mean / max). 
+# Using SSE and n lets us pool all valid observations, rather than giving
+# years with different amounts of missingness the same weight.
+score_path = function(preds, observed) {
+  valid = is.finite(observed)
+  stopifnot(nrow(preds) == length(observed))
+  if(!any(valid)) return(list(sse = rep(0, ncol(preds)), n = 0L))
+  errors = sweep(preds[valid, , drop = FALSE], 1, observed[valid], "-")
+  list(sse = colSums(errors^2), n = sum(valid))
+}
+
+model_key = function(h, response) paste0("day", 15+h, "_", response)
+
+# Metadata and untransformed observations for the forecast dates.
+make_pred_df = function(df, h) {
+  pred_df = df[df$validation, , drop = FALSE] |>
+    select(airport, date, target_date, year, month,
+           all_of(response_cols), Min.TemperatureF, Max.TemperatureF)
+  pred_df$horizon = h
+  pred_df
+}
+
+# Reconstruct temperatures and evaluate the actual assignment's loss.
+evaluate_predictions = function(predictions) {
+  predictions = predictions |>
+    mutate(
+      Min.TemperatureF_pred = Mean.TemperatureF_pred - delta_min_pred,
+      Max.TemperatureF_pred = Mean.TemperatureF_pred + delta_plus_pred,
+      sq_error_mean = (Mean.TemperatureF - Mean.TemperatureF_pred)^2,
+      sq_error_min = (Min.TemperatureF - Min.TemperatureF_pred)^2,
+      sq_error_max = (Max.TemperatureF - Max.TemperatureF_pred)^2
+    )
+  errors_long = predictions |>
+    pivot_longer(cols = starts_with("sq_error_"),
+                 names_to = "temperature", values_to = "sq_error")
+  list(predictions = predictions, errors_long = errors_long,
+       mse = mean(errors_long$sq_error, na.rm = TRUE))
+}
+```
+
+## 5. Preliminary (ordinary) leave-one-year-out CV
+
+For each horizon h = 1:5 and response (3), hold out each year once, fit the model on the remaining nine years, and predict the response on day 15+h of every month in the held-out year using weather info from the first 15 days of that month.
+
+Every fit estimates all 25 lambda values together. Store predictions
+for every candidate lambda, then choose the one with the lowest pooled CV MSPE
+for that model's response on its original scale.
+
+This section is intended for demonstration / to understand performance and choose the final lambda
+for each model. The minimum CV error here is not yet an independent error estimate
+because the same CV results are used for tuning. 
+
+We retain the held-out predictions at ALL lambdas so the nested CV outer evaluations do not require
+refitting these same models.
+
+```{r preliminary-cv}
+prelim_paths = list()
+prelim_cv_results = list()
+prelim_selected = list()
+prelim_predictions = list()
+prelim_start = Sys.time()
+
+for(h in horizons) {
+  df = model_data[[h]]
+  x = make_x(df) # construct once per horizon, not once per fit
+  test_rows = which(df$validation)
+  pred_df = make_pred_df(df, h)
+
+  for(response in response_cols) {
+    key = model_key(h, response)
+    message("Preliminary CV: ", key)
+
+    cv_preds = matrix(NA_real_, nrow = length(test_rows),
+                      ncol = length(lambda_grid))
+
+    for(test_year in years) {
+      test_idx = which(df$year == test_year & df$validation)
+      result = fit_ridge_path(
+        df = df, x = x, response = response,
+        training_years = setdiff(years, test_year), test_idx = test_idx
+      )
+      cv_preds[match(test_idx, test_rows), ] = result$preds
+    }
+
+    stopifnot(all(is.finite(cv_preds)))
+    score = score_path(cv_preds, df[[response]][test_rows])
+    stopifnot(score$n > 0)
+    cv_mse = score$sse/score$n
+    best = which.min(cv_mse) # grid is decreasing, so exact ties favor larger lambda
+
+    prelim_paths[[key]] = cv_preds
+    prelim_cv_results[[key]] = data.frame(
+      horizon = h, response = response, lambda = lambda_grid, mse = cv_mse
+    )
+    prelim_selected[[key]] = data.frame(
+      horizon = h, response = response, lambda = lambda_grid[best],
+      mse = cv_mse[best], n = score$n,
+      grid_boundary = best %in% c(1, length(lambda_grid))
+    )
+    pred_df[[paste0(response, "_pred")]] = cv_preds[, best]
+  }
+  prelim_predictions[[as.character(h)]] = pred_df
+}
+
+prelim_cv_results = bind_rows(prelim_cv_results)
+prelim_selected = bind_rows(prelim_selected)
+prelim_eval = evaluate_predictions(bind_rows(prelim_predictions))
+prelim_predictions = prelim_eval$predictions
+prelim_errors_long = prelim_eval$errors_long
+prelim_mse = prelim_eval$mse
+
+prelim_selected
+prelim_mse
+Sys.time() - prelim_start
+
+# Keep a checkpoint so the preliminary results are available even if the
+# more expensive nested stage is interrupted. Keep the setup unchanged if
+# loading this checkpoint and continuing with Sections 6-8.
+saveRDS(list(prelim_paths = prelim_paths,
+             prelim_cv_results = prelim_cv_results,
+             prelim_selected = prelim_selected,
+             prelim_predictions = prelim_predictions,
+             prelim_errors_long = prelim_errors_long,
+             prelim_mse = prelim_mse,
+             lambda_grid = lambda_grid, max_k = max_k,
+             lagged_cols = lagged_cols, years = years, horizons = horizons,
+             train_all_days = train_all_days, ridge_thresh = ridge_thresh,
+             ridge_maxit = ridge_maxit),
+        "STATS600_preliminary_ridge_cv.rds")
+```
+
+Some notes on prelim_paths matrix, because it's an important part of our code structure: 
+Each row = one held-out observation. So for the day 16 model, it has one row for day 16 of each month in 2005, then each month in 2006, and so on through 2014. Then each column corresponds to one value of lambda. Each entry is then the hold-out prediction for that day at every value of lambda.
+
+
+```{r preliminary-plots, fig.width=10, fig.height=5}
+# Check whether the minimum is at the edge of the lambda grid.
+ggplot(prelim_cv_results,
+       aes(x = lambda, y = mse, color = factor(horizon))) +
+  geom_line() + geom_point(size = 0.8) +
+  scale_x_log10() + facet_wrap(~response, scales = "free_y") +
+  labs(color = "Horizon", y = "Preliminary CV MSPE (response scale)") +
+  theme_bw()
+
+prelim_errors_long |>
+  group_by(horizon, temperature) |>
+  summarise(mse = mean(sq_error, na.rm = TRUE),
+            n = sum(is.finite(sq_error)), .groups = "drop")
+```
+
+If many lambdas are selected at the lower or upper grid boundary, inspect the
+curves and consider changing the grid before running the final pipeline... 
+
+Note that a boundary minimum is not automatically problematic if the curve is nearly flat.
+The preliminary, nested and final fitting sections must use the same fixed
+configuration, lambda grid and data. If you change any of these, rerun the
+preliminary section too.
+
+The preliminary objects are also saved in `STATS600_preliminary_ridge_cv.rds`.
+To resume after restarting R, run setup, cleaning, lag construction and the
+helper definitions (Sections 3-4), then run the optional checkpoint chunk below
+instead of rerunning the preliminary fits. Do not use a checkpoint if the data,
+configuration or modeling functions have changed.
+
+```{r resume-preliminary, eval=FALSE}
+checkpoint = readRDS("STATS600_preliminary_ridge_cv.rds")
+stopifnot(identical(checkpoint$lambda_grid, lambda_grid),
+          identical(checkpoint$max_k, max_k),
+          identical(checkpoint$lagged_cols, lagged_cols),
+          identical(checkpoint$years, years),
+          identical(checkpoint$horizons, horizons),
+          identical(checkpoint$train_all_days, train_all_days),
+          identical(checkpoint$ridge_thresh, ridge_thresh),
+          identical(checkpoint$ridge_maxit, ridge_maxit))
+prelim_paths = checkpoint$prelim_paths
+prelim_cv_results = checkpoint$prelim_cv_results
+prelim_selected = checkpoint$prelim_selected
+prelim_predictions = checkpoint$prelim_predictions
+prelim_errors_long = checkpoint$prelim_errors_long
+prelim_mse = checkpoint$prelim_mse
+```
+
+## 6. Nested CV: estimate MSPE of the ridge tuning procedure
+
+This is how we get our actual MSPE estimate.
+
+In ordinary nested leave-one-year-out CV, each outer year is excluded from all
+lambda selection. Inner CV on the other nine years chooses lambda using fits
+on eight years. The model fitted on nine years is evaluated on the outer year.
+
+### A computation change from what I was doing before: avoid duplicate fits
+
+There are 90 ordered combinations of outer and inner years, but only 45 distinct
+pairs of excluded years. For example, outer 2005 / inner 2006 and outer 2006 /
+inner 2005 both train on 2007-2014. Fit this training set once and predict both
+held-out years. Use the 2006 errors when selecting lambda for outer 2005, and the
+2005 errors when selecting lambda for outer 2006. Neither fit uses either
+held-out year's responses or predictors for training. The assignment of errors is crucial.
+
+After selecting a lambda for an outer year, use the matching prediction column
+from Section 5, whose model was fitted on the other nine years. This is exactly
+the outer refit we would otherwise perform; it does not use the outer year's
+error to select lambda. No need to fit the model again.
+
+```{r nested-cv}
+nested_mse = NA_real_
+outer_results = NULL
+outer_predictions = NULL
+errors_long = NULL
+inner_cv_results = NULL
+
+if(run_nested_cv) {
+  nested_start = Sys.time()
+  outer_results = list()
+  outer_predictions = list()
+  inner_cv_results = list()
+
+  # Each column is one unordered pair of excluded calendar years.
+  year_pairs = combn(years, 2)
+
+  for(h in horizons) {
+    df = model_data[[h]]
+    x = make_x(df)
+    test_rows = which(df$validation)
+    pred_df = make_pred_df(df, h)
+
+    for(response in response_cols) {
+      key = model_key(h, response)
+      message("Nested CV: ", key)
+
+      # One row for each OUTER holdout year; one column for each lambda.
+      inner_sse = matrix(0, nrow = length(years), ncol = length(lambda_grid))
+      inner_n = rep(0, length(years))
+
+      for(pair_idx in seq_len(ncol(year_pairs))) {
+        excluded_years = year_pairs[, pair_idx]
+        test_idx = which(df$year %in% excluded_years & df$validation)
+        result = fit_ridge_path(
+          df = df, x = x, response = response,
+          training_years = setdiff(years, excluded_years), test_idx = test_idx
+        )
+
+        # For each possible outer year in this pair, only use the OTHER
+        # year's errors to tune lambda. Never use the outer year's errors.
+        for(outer_year in excluded_years) {
+          inner_year = setdiff(excluded_years, outer_year)
+          inner_rows = which(df$year[test_idx] == inner_year)
+          score = score_path(result$preds[inner_rows, , drop = FALSE],
+                             df[[response]][test_idx[inner_rows]])
+          outer_row = match(outer_year, years)
+          inner_sse[outer_row, ] = inner_sse[outer_row, ] + score$sse
+          inner_n[outer_row] = inner_n[outer_row] + score$n
+        }
+      }
+
+      stopifnot(all(inner_n > 0))
+      inner_mse = sweep(inner_sse, 1, inner_n, "/")
+      nested_preds = rep(NA_real_, length(test_rows))
+
+      for(outer_year in years) {
+        outer_row = match(outer_year, years)
+        best = which.min(inner_mse[outer_row, ])
+        outer_rows = which(df$year[test_rows] == outer_year)
+
+        # Reuse the nine-year fit from preliminary CV, at the lambda chosen
+        # using ONLY the eight-year fits' inner validation errors.
+        nested_preds[outer_rows] = prelim_paths[[key]][outer_rows, best]
+        observed = df[[response]][test_rows[outer_rows]]
+        valid = is.finite(observed)
+        outer_error = (nested_preds[outer_rows][valid] - observed[valid])^2
+
+        outer_results[[length(outer_results)+1]] = data.frame(
+          year = outer_year, horizon = h, response = response,
+          lambda = lambda_grid[best],
+          inner_mse = inner_mse[outer_row, best],
+          mse = if(any(valid)) mean(outer_error) else NA_real_,
+          n = sum(valid), grid_boundary = best %in% c(1, length(lambda_grid))
+        )
+        inner_cv_results[[length(inner_cv_results)+1]] = data.frame(
+          outer_year = outer_year, horizon = h, response = response,
+          lambda = lambda_grid, mse = inner_mse[outer_row, ]
+        )
+      }
+      stopifnot(all(is.finite(nested_preds)))
+      pred_df[[paste0(response, "_pred")]] = nested_preds
+    }
+    outer_predictions[[as.character(h)]] = pred_df
+  }
+
+  outer_results = bind_rows(outer_results)
+  inner_cv_results = bind_rows(inner_cv_results)
+  nested_eval = evaluate_predictions(bind_rows(outer_predictions))
+  outer_predictions = nested_eval$predictions
+  errors_long = nested_eval$errors_long
+  nested_mse = nested_eval$mse
+
+  print(nested_mse)
+  print(Sys.time() - nested_start)
+}
+```
+
+```{r nested-summary, fig.width=10, fig.height=5}
+if(run_nested_cv) {
+  print(data.frame(preliminary_mse = prelim_mse, nested_mse = nested_mse))
+
+  print(errors_long |>
+          group_by(horizon, temperature) |>
+          summarise(mse = mean(sq_error, na.rm = TRUE),
+                    n = sum(is.finite(sq_error)), .groups = "drop"))
+
+  print(ggplot(errors_long |>
+                 group_by(horizon, temperature) |>
+                 summarise(mse = mean(sq_error, na.rm = TRUE), .groups = "drop"),
+               aes(x = horizon, y = mse, color = temperature)) +
+          geom_line() + geom_point() + scale_x_continuous(breaks = horizons) +
+          labs(y = "Nested CV MSPE", color = "Temperature") + theme_bw())
+
+  print(errors_long |>
+          group_by(airport) |>
+          summarise(mse = mean(sq_error, na.rm = TRUE), .groups = "drop"))
+}
+```
+
+The nested MSPE evaluates the specified modeling and lambda-selection procedure
+with nine years of training data. It is not guaranteed to be exactly unbiased
+for the final ten-year model, particularly with dependence across years or if
+we chose this specification using the same historical data. The independent
+validation year is the ultimate test. We tune each response separately on its
+original scale, then evaluate the reconstructed min/mean/max loss; we are not
+jointly optimizing the three lambdas.
+
+## 7. Final models for the actual validation predictions
+
+Section 5 already performed ordinary CV on all ten years. Reuse its selected
+lambdas; nested CV does not determine the final lambdas. Refit one ridge path
+for each horizon and response using all ten years, and store the chosen lambda,
+training medians, and back-transformation factor. Keep the path (rather than
+fitting just one lambda) for consistency and warm starts.
+
+```{r final-models}
+final_models = list()
+final_summary = list()
+final_start = Sys.time()
+
+for(h in horizons) {
+  df = model_data[[h]]
+  x = make_x(df)
+  for(response in response_cols) {
+    key = model_key(h, response)
+    message("Final fit: ", key)
+    selected = prelim_selected |>
+      filter(horizon == h, .data$response == .env$response)
+    stopifnot(nrow(selected) == 1)
+
+    result = fit_ridge_path(
+      df = df, x = x, response = response, training_years = years,
+      keep_model = TRUE
+    )
+    result$lambda = selected$lambda
+    result$preds = NULL
+    final_models[[key]] = result
+    final_summary[[key]] = selected
+  }
+}
+
+final_summary = bind_rows(final_summary)
+final_summary
+Sys.time() - final_start
+```
+
+### Prediction helper for new data
+
+`new_df` must have one row per forecast origin/airport and the same lagged
+weather column names as `model_data[[h]]`, along with `airport` and the actual
+`target_date` for the requested horizon. It does NOT need target responses.
+Build new data using only the weather observed through day 15; do not use a
+lead of future weather values to construct predictors. The helper automatically
+uses the saved training medians and delta back-transformation. The validation
+file format is not yet known, so this is a model-ready prediction helper,
+not a complete parser of the future validation dataset.
+
+```{r prediction-helper}
+predict_final_ridge = function(model, new_df) {
+  x_new = make_x(new_df, airport_levels = model$airport_levels,
+                 weather_cols = model$weather_cols)
+  stopifnot(identical(colnames(x_new), model$design_cols))
+
+  for(j in which(colnames(x_new) %in% model$weather_cols)) {
+    bad = !is.finite(x_new[, j])
+    x_new[bad, j] = model$medians[j]
+  }
+
+  preds = as.numeric(predict(model$fit, newx = x_new, s = model$lambda))
+  if(is_delta(model$response)) {
+    preds = pmax(preds, 0)
+  }
+  stopifnot(all(is.finite(preds)))
+  preds
+}
+
+predict_horizon = function(new_df, h, models = final_models) {
+  out = new_df |> select(airport, target_date)
+  for(response in c("Mean.TemperatureF", "delta_min", "delta_plus")) {
+    out[[paste0(response, "_pred")]] = predict_final_ridge(
+      models[[model_key(h, response)]], new_df
+    )
+  }
+  out |>
+    mutate(Min.TemperatureF_pred = Mean.TemperatureF_pred - delta_min_pred,
+           Max.TemperatureF_pred = Mean.TemperatureF_pred + delta_plus_pred)
+}
+
+# Smoke check the helper on existing model-ready rows; NOT an MSPE estimate.
+head(predict_horizon(model_data[[1]] |> filter(validation) |> head(6), 1))
+```
+
+## 8. Save results
+
+```{r save-results}
+saveRDS(
+  list(
+    final_models = final_models,
+    final_summary = final_summary,
+    prelim_cv_results = prelim_cv_results,
+    prelim_selected = prelim_selected,
+    prelim_predictions = prelim_predictions,
+    prelim_mse = prelim_mse,
+    outer_results = outer_results,
+    inner_cv_results = inner_cv_results,
+    outer_predictions = outer_predictions,
+    nested_mse = nested_mse,
+    airports = airports, response_cols = response_cols,
+    predictor_cols = predictor_cols, lagged_cols = lagged_cols,
+    event_types = event_types, max_k = max_k, horizons = horizons,
+    lambda_grid = lambda_grid, train_all_days = train_all_days,
+    ridge_thresh = ridge_thresh, ridge_maxit = ridge_maxit
+  ),
+  "STATS600_base_ridge_results.rds"
+)
+```
+
+## Runtime and choices
+
+- The uploaded setup uses `max_k = 15` and excludes historical deltas. All
+  weather predictors at all specified lags are retained. Set `max_k = 5` in
+  setup if the group decides to use the shorter window (rerun lagged data and
+  all modeling sections after changing it).
+- Ridge (`alpha = 0`) avoids variable selection and shrinks correlated weather
+  coefficients. Airport/seasonal columns are unpenalized; `standardize = TRUE`
+  uses training data to scale the weather columns internally in glmnet.
+- The 25-point grid from 1000 to 0.01 is a starting point, not guaranteed to
+  bracket the best lambda. Ridge and LASSO lambda scales need not agree.
+- The convergence threshold is relaxed from 1e-7 to 1e-6; verify predictions
+  if numerical accuracy or convergence becomes a concern. The maximum
+  iteration limit remains generous. No claims about measured speed are made.
+- Design matrices are built once per horizon per stage. CV medians are only
+  calculated for weather columns with missing values in that fit's data.
+- Ten preliminary paths per model, 45 extra nested paths per model, and one
+  final path per model give 56 paths per model, or 840 paths overall. A naive
+  nested implementation plus final tuning/fitting takes 1,665 paths for 15
+  models. The reduced count does not change the nested CV folds.
+- Set `run_nested_cv = FALSE` to skip the expensive nested stage while the
+  group develops the model. Preliminary estimates will still be available.
+  Do not report them as independent estimates of final performance.
+  
+  
+### More Evaluation / Exploration
+
+```{r overall-errors}
+
+prelim_errors_long |>
+  group_by(temperature) |>
+  summarise(
+    mse = mean(sq_error, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+errors_long |>
+  group_by(temperature) |>
+  summarise(
+    mse = mean(sq_error, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+nested_mse_year = errors_long |>
+  group_by(year) |>
+  summarise(
+    mse = mean(sq_error, na.rm = TRUE),
+    n = sum(is.finite(sq_error)),
+    .groups = "drop"
+  )
+
+nested_mse_year
+
+ggplot(
+  data = nested_mse_year,
+  aes(x = year, y = mse)
+) +
+  geom_line(color = "royalblue3", linewidth = 1) +
+  geom_point(color = "royalblue3", size = 2) +
+  geom_hline(
+    yintercept = nested_mse,
+    linetype = "dashed",
+    color = "red3"
+  ) +
+  scale_x_continuous(breaks = years) +
+  xlab("Outer holdout year") +
+  ylab("Nested CV MSE") +
+  theme_bw()
+```
+
+
+```{r investigating-AR1}
+residuals_list = list()
+
+for(h in horizons) {
+
+  df = model_data[[h]]
+  x = make_x(df)
+
+  for(response in response_cols) {
+
+    key = model_key(h, response)
+    model = final_models[[key]]
+
+    # Get the rows that were used to train this model
+    train_idx = training_idx(df, years, response)
+
+    x_train = x[train_idx, , drop = FALSE]
+
+    # Impute using saved training medians
+    for(j in which(colnames(x_train) %in% lagged_cols)) {
+
+      bad = !is.finite(x_train[, j])
+      x_train[bad, j] = model$medians[j]
+
+    }
+
+    # Obtain fitted values at the selected lambda
+    fitted_values = as.numeric(
+      predict(
+        model$fit,
+        newx = x_train,
+        s = model$lambda
+      )
+    )
+
+    residuals_list[[key]] = data.frame(
+      airport = df$airport[train_idx],
+      date = df$target_date[train_idx],
+      horizon = h,
+      response = response,
+      observed = df[[response]][train_idx],
+      fitted = fitted_values,
+      residual = df[[response]][train_idx] - fitted_values
+    )
+  }
+}
+
+residuals_df = bind_rows(residuals_list) |>
+  arrange(horizon, response, airport, date)
+
+max_resid_lag = 15
+
+resid_cors_list = list()
+
+for(h in horizons) {
+
+  for(r in response_cols) {
+
+    for(a in airports) {
+
+      current_df = residuals_df |>
+        filter(
+          horizon == h,
+          response == r,
+          airport == a
+        ) |>
+        arrange(date)
+
+      for(k in 0:max_resid_lag) {
+
+        # Match residuals separated by exactly k days
+        lag_idx = match(
+          current_df$date - k,
+          current_df$date
+        )
+
+        resid_lagged = current_df$residual[lag_idx]
+
+        valid = is.finite(current_df$residual) &
+          is.finite(resid_lagged) &
+          year(current_df$date) == year(current_df$date - k)
+
+        current_cor = if(
+          sum(valid) > 1 &&
+          sd(current_df$residual[valid]) > 0 &&
+          sd(resid_lagged[valid]) > 0
+        ) {
+          cor(
+            current_df$residual[valid],
+            resid_lagged[valid]
+          )
+        } else {
+          NA_real_
+        }
+
+        resid_cors_list[[length(resid_cors_list)+1]] = 
+          data.frame(
+            horizon = h,
+            response = r,
+            airport = a,
+            lag = k,
+            correlation = current_cor,
+            n = sum(valid)
+          )
+      }
+    }
+  }
+}
+
+resid_cors_df = bind_rows(resid_cors_list)
+
+avg_resid_cors_df = resid_cors_df |>
+  group_by(horizon, response, lag) |>
+  summarise(
+    correlation = mean(correlation, na.rm = TRUE),
+    n_airports = sum(is.finite(correlation)),
+    .groups = "drop"
+  )
+
+ggplot(
+  data = avg_resid_cors_df,
+  aes(x = lag, y = correlation)
+) +
+  geom_line(linewidth = 0.8, color = "royalblue3") +
+  geom_point(color = "royalblue3") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  facet_grid(response ~ horizon) +
+  scale_x_continuous(breaks = seq(0, 15, 3)) +
+  coord_cartesian(ylim = c(-1, 1)) +
+  xlab("Lag (days)") +
+  ylab("Average residual autocorrelation") +
+  theme_bw()
+```
+
+```{r}
+rho_df = resid_cors_df |>
+  filter(lag == 1) |>
+  select(
+    horizon,
+    response,
+    airport,
+    rho = correlation
+  )
+
+ar1_comparison_df = resid_cors_df |>
+  left_join(
+    rho_df,
+    by = c("horizon", "response", "airport")
+  ) |>
+  mutate(
+    ar1_correlation = rho^lag
+  ) |>
+  group_by(horizon, response, lag) |>
+  summarise(
+    observed = mean(correlation, na.rm = TRUE),
+    theoretical = mean(ar1_correlation, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  pivot_longer(
+    cols = c(observed, theoretical),
+    names_to = "type",
+    values_to = "correlation"
+  )
+ggplot(
+  data = ar1_comparison_df,
+  aes(
+    x = lag,
+    y = correlation,
+    color = type,
+    linetype = type
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  facet_grid(response ~ horizon) +
+  scale_x_continuous(breaks = seq(0, 15, 3)) +
+  coord_cartesian(ylim = c(-1, 1)) +
+  scale_color_manual(
+    values = c(
+      "observed" = "royalblue3",
+      "theoretical" = "red3"
+    )
+  ) +
+  xlab("Lag (days)") +
+  ylab("Residual autocorrelation") +
+  theme_bw()
+```
+
+```{r}
+ggplot(
+  data = rho_df,
+  aes(
+    x = factor(horizon),
+    y = airport,
+    fill = rho
+  )
+) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(label = round(rho, 2)),
+    size = 3
+  ) +
+  facet_wrap(~response, nrow = 1) +
+  scale_fill_gradient2(
+    low = "royalblue3",
+    mid = "white",
+    high = "red3",
+    midpoint = 0,
+    limits = c(-1, 1)
+  ) +
+  xlab("Horizon") +
+  ylab("Airport") +
+  labs(fill = "Lag-1 correlation") +
+  theme_bw()
+```
+

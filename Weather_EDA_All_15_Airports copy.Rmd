@@ -1,0 +1,500 @@
+---
+title: "STATS600 Weather EDA - All 15 Airports"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    self_contained: true
+---
+
+This file uses the cleaning and forecast-origin rules in `STATS600_trial(1).Rmd`. Run with `weather.rda` in the working directory. All plots use cleaned data. Correlations use pairwise finite observations (no imputation); these are descriptive, not CV scores.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(lubridate)
+library(htmltools)
+library(jsonlite)
+
+load("weather.rda")
+
+airports = c("ABQ", "ATL", "BOS", "DEN", "DFW", "DLH", "DTW",
+             "EYW", "IAD", "LAN", "LAX", "SEA", "SFO", "SLC", "TVC")
+response_cols = c("Min.TemperatureF", "Mean.TemperatureF", "Max.TemperatureF",
+                  "delta_min", "delta_plus")
+max_k = 15
+horizons = 1:5
+train_all_days = TRUE # same as model; FALSE restricts origins to day 15
+knitr::opts_chunk$set(fig.width = 12, fig.height = 7, warning = FALSE)
+```
+
+## 1. Data preparation and cleaning
+
+```{r clean-data}
+dates = as.Date(rownames(weather))
+stopifnot(!anyNA(dates), all(diff(dates) == 1))
+
+airport_list = list()
+event_types = c("Fog", "Rain", "Snow", "Thunderstorm", "Hail", "Tornado")
+
+for(airport in airports) {
+  current_df = weather[, startsWith(colnames(weather), paste0(airport, "_")), drop = FALSE]
+  colnames(current_df) = sub(paste0("^", airport, "_"), "", colnames(current_df))
+  
+  current_df$Max.Gust.SpeedMPH = ifelse(
+    is.na(current_df$Max.Gust.SpeedMPH),
+    current_df$Mean.Wind.SpeedMPH,
+    current_df$Max.Gust.SpeedMPH
+  )
+  current_df$PrecipitationIn = as.character(current_df$PrecipitationIn)
+  current_df$PrecipitationIn = ifelse(current_df$PrecipitationIn == "T", "0", current_df$PrecipitationIn)
+  
+  events = trimws(as.character(current_df$Events))
+
+  events[!is.na(events) & events == ""] = "None"
+  
+  current_df$Events = NULL
+  
+  for(event in event_types) {
+    current_df[[paste0("Events_", event)]] = as.numeric(
+      grepl(event, events, fixed = TRUE)
+    )
+  }
+  
+  remaining_events = gsub(
+    paste(c(event_types, "None"), collapse = "|"),
+    "",
+    events
+  )
+  current_df$Events_Other = as.numeric(
+    grepl("[[:alpha:]]", remaining_events)
+  )
+  current_df$Events_Missing = as.numeric(is.na(events))
+  current_df$Events_None = as.numeric(
+    !is.na(events) & events == "None"
+  ) 
+  
+  # Convert numeric weather columns safely, including factors.
+  current_df = current_df |>
+    mutate(across(everything(), ~as.numeric(as.character(.x))))
+  
+  current_df$delta_min = current_df$Mean.TemperatureF - current_df$Min.TemperatureF # Adjusted responses
+  current_df$delta_plus = current_df$Max.TemperatureF - current_df$Mean.TemperatureF
+  current_df$date = dates
+  current_df$airport = airport
+  airport_list[[airport]] = current_df
+}
+
+weather_long = bind_rows(airport_list) |>
+  arrange(airport, date)
+
+predictor_cols = setdiff(colnames(weather_long), c("airport", "date"))
+years = sort(unique(year(weather_long$date)))
+stopifnot(length(years) == 10)
+```
+
+```{r clean-temperatures}
+temp_cols = c("Max.TemperatureF", "Mean.TemperatureF", "Min.TemperatureF")
+
+temp_outliers = weather_long |>
+  filter(if_any(all_of(temp_cols), ~.x > 150 | .x < -100)) |>
+  select(airport, date, all_of(temp_cols), delta_min, delta_plus)
+
+weather_long = weather_long |>
+  mutate(across(all_of(temp_cols), ~ifelse(.x > 150 | .x < -100, NA_real_, .x)))
+
+weather_long$delta_min = weather_long$Mean.TemperatureF - weather_long$Min.TemperatureF
+weather_long$delta_plus = weather_long$Max.TemperatureF - weather_long$Mean.TemperatureF
+
+temp_inconsistent = weather_long |>
+  filter(Max.TemperatureF < Mean.TemperatureF | Mean.TemperatureF < Min.TemperatureF) |>
+  select(airport, date, all_of(temp_cols), delta_min, delta_plus)
+
+weather_long = weather_long |>
+  mutate(inconsistent = coalesce(Max.TemperatureF < Mean.TemperatureF, FALSE) |
+           coalesce(Mean.TemperatureF < Min.TemperatureF, FALSE)) |>
+  mutate(across(all_of(temp_cols), ~ifelse(inconsistent, NA_real_, .x))) |>
+  select(-inconsistent)
+
+weather_long$delta_min = weather_long$Mean.TemperatureF - weather_long$Min.TemperatureF
+weather_long$delta_plus = weather_long$Max.TemperatureF - weather_long$Mean.TemperatureF
+
+stopifnot(all(weather_long$delta_min >= 0, na.rm = TRUE),
+          all(weather_long$delta_plus >= 0, na.rm = TRUE))
+
+data.frame(outlier_rows = nrow(temp_outliers),
+           inconsistent_rows_after_outlier_cleaning = nrow(temp_inconsistent))
+temp_outliers |> count(airport, sort = TRUE)
+temp_inconsistent |> count(airport, sort = TRUE)
+```
+
+## 2. Candidate weather-change predictors
+
+A change over d days is X(t) - X(t-d). All changes are backward-looking, computed after temperature cleaning and separately within airport and calendar year. Missing endpoints give missing changes. In the forecast EDA a change is only available when both endpoints fall in the observed 15-day window. For example, a 3-day change at prev_13 is unavailable. When adapting these to the five-day model, either keep the original 15-day availability window or restrict both endpoints to the five-day window explicitly.
+
+```{r changes}
+change_sources = intersect(c("Mean.TemperatureF", "Max.TemperatureF",
+                             "Min.TemperatureF", "Mean.Sea.Level.PressureIn",
+                             "Mean.Dew.PointF", "Mean.Humidity",
+                             "Mean.Wind.SpeedMPH", "Cloud.Cover"),
+                           colnames(weather_long))
+# Some versions use slightly different pressure/dew-point column names.
+change_sources = unique(c(change_sources,
+                          grep("^Mean.*(Pressure|Dew)", colnames(weather_long), value = TRUE)))
+change_days = c(1, 3)
+change_lookup = integer(0)
+
+weather_long = weather_long |>
+  group_by(airport, calendar_year = year(date)) |>
+  arrange(date, .by_group = TRUE)
+
+for(p in change_sources) {
+  for(d in change_days) {
+    new_name = paste0(p, "_change_", d, "d")
+    weather_long = weather_long |>
+      mutate(!!new_name := .data[[p]] - dplyr::lag(.data[[p]], n = d))
+    change_lookup[new_name] = d
+  }
+}
+
+weather_long = weather_long |>
+  ungroup() |>
+  select(-calendar_year) |>
+  arrange(airport, date)
+
+predictor_cols = setdiff(colnames(weather_long), c("airport", "date"))
+change_lookup
+```
+
+## 3. Cleaned temperature series and missingness
+
+```{r temperature-series, fig.height=12}
+weather_long |>
+  select(airport, date, all_of(temp_cols)) |>
+  pivot_longer(all_of(temp_cols), names_to = "temperature", values_to = "value") |>
+  ggplot(aes(date, value, color = temperature)) +
+  geom_line(linewidth = 0.2, alpha = 0.7) +
+  facet_wrap(~airport, ncol = 3) +
+  theme_bw() + labs(x = NULL, y = "Temperature (F)")
+```
+
+```{r cleaned-distributions, fig.height=8}
+weather_long |>
+  pivot_longer(all_of(response_cols), names_to = "response", values_to = "value") |>
+  ggplot(aes(airport, value)) + geom_boxplot(outlier.size = 0.5) +
+  facet_wrap(~response, scales = "free_y") + theme_bw()
+```
+
+```{r missingness}
+missing_df = weather_long |>
+  group_by(airport) |>
+  summarise(across(all_of(predictor_cols), ~mean(!is.finite(.x))), .groups = "drop") |>
+  pivot_longer(-airport, names_to = "predictor", values_to = "prop_missing")
+missing_df |> arrange(desc(prop_missing)) |> head(30)
+ggplot(missing_df, aes(airport, predictor, fill = prop_missing)) +
+  geom_tile() + scale_fill_viridis_c(limits = c(0, 1)) + theme_bw()
+```
+
+## 4. Forecast alignment and correlation calculations
+
+The original EDA lagged predictors relative to the response. Here prev_1 is the forecast-origin day, prev_2 is one day before the origin, and prev_15 is fourteen days before the origin. At horizon h the actual target-relative lag is h + k - 1. We keep the same calendar-year and 15-day eligibility restrictions as the fitted models, even for short lags. Horizon 0 is included for descriptive same-day relationships on eligible origins only. Every airport shares the same dates; no dates are removed by cleaning. `train_all_days = FALSE` restricts to origins on day 15 of each month.
+
+```{r alignment}
+airport_data = split(weather_long, weather_long$airport)
+for(a in airports) {
+  stopifnot(identical(airport_data[[a]]$date, dates))
+}
+
+origin_rows = list()
+for(h in c(0, horizons)) {
+  i = which(seq_along(dates) >= max_k & seq_along(dates) + h <= length(dates))
+  i = i[year(dates[i] - (max_k-1L)) == year(dates[i]) &
+          year(dates[i+h]) == year(dates[i])]
+  if(!train_all_days) i = i[day(dates[i]) == 15L]
+  origin_rows[[as.character(h)]] = i
+}
+
+alignment_example = data.frame(origin = dates[origin_rows[["1"]]],
+                               target = dates[origin_rows[["1"]]+1])
+head(alignment_example)
+
+# Availability of candidate change predictors at each origin-relative lag.
+valid_predictors = function(k) {
+  excluded = names(change_lookup)[k + change_lookup > max_k]
+  setdiff(predictor_cols, excluded)
+}
+
+get_pairs = function(airport, h, k, predictor, response) {
+  stopifnot(predictor %in% predictor_cols, response %in% response_cols,
+            k %in% 1:max_k, as.character(h) %in% names(origin_rows))
+  df = airport_data[[airport]]
+  i = origin_rows[[as.character(h)]]
+  x = df[[predictor]][i-k+1L]
+  if(!predictor %in% valid_predictors(k)) x[] = NA_real_
+  data.frame(airport = airport, origin_date = df$date[i], target_date = df$date[i+h],
+             x = x, y = df[[response]][i+h])
+}
+```
+
+```{r correlations}
+cors_list = list()
+for(a in airports) {
+  df = airport_data[[a]]
+  for(h in c(0, horizons)) {
+    i = origin_rows[[as.character(h)]]
+    y = as.matrix(df[i+h, response_cols, drop = FALSE])
+    y[!is.finite(y)] = NA_real_
+    for(k in 1:max_k) {
+      x = as.matrix(df[i-k+1L, predictor_cols, drop = FALSE])
+      x[!is.finite(x)] = NA_real_
+      x[, !predictor_cols %in% valid_predictors(k)] = NA_real_
+      cors = suppressWarnings(cor(x, y, use = "pairwise.complete.obs"))
+      n_pairs = crossprod(1L * !is.na(x), 1L * !is.na(y))
+      current = as.data.frame(as.table(cors), stringsAsFactors = FALSE)
+      colnames(current) = c("predictor", "response", "correlation")
+      current$n_pairs = as.vector(n_pairs)
+      current$airport = a
+      current$horizon = h
+      current$lag = k
+      current$target_relative_lag = h+k-1L
+      cors_list[[length(cors_list)+1L]] = current
+    }
+  }
+}
+cors_plot_df = bind_rows(cors_list)
+```
+
+## 5. Correlation heatmaps
+
+Each figure contains all 15 airports. The default view displays every predictor and lag for a chosen horizon and response; change the selectors in R or use the full correlation table. Gray indicates unavailable or undefined correlations (including constant indicators). The same-day heatmap uses horizon 0, prev_1.
+
+```{r heatmaps, fig.height=14, fig.width=15}
+plot_cor_heatmap = function(h, response_name) {
+  ggplot(cors_plot_df |> filter(horizon == h, response == response_name),
+         aes(lag, predictor, fill = correlation)) +
+    geom_tile() + facet_wrap(~airport, ncol = 3) +
+    scale_x_continuous(breaks = c(1, 5, 10, 15)) +
+    scale_fill_gradient2(low = "royalblue3", mid = "white", high = "firebrick",
+                         limits = c(-1, 1), midpoint = 0, na.value = "grey85") +
+    labs(title = paste("Horizon", h, "-", response_name), x = "Origin-relative lag", y = NULL) +
+    theme_bw(base_size = 9) + theme(axis.text.y = element_text(size = 5))
+}
+
+# All five responses, for every forecast horizon.
+heatmap_horizons = horizons
+for(h in heatmap_horizons) {
+  for(r in response_cols) print(plot_cor_heatmap(h, r))
+}
+```
+
+```{r same-day-heatmap, fig.height=14, fig.width=14}
+ggplot(cors_plot_df |> filter(horizon == 0, lag == 1),
+       aes(response, predictor, fill = correlation)) +
+  geom_tile() + facet_wrap(~airport, ncol = 3) +
+  scale_fill_gradient2(low = "royalblue3", mid = "white", high = "firebrick",
+                       limits = c(-1, 1), na.value = "grey85") +
+  theme_bw(base_size = 9) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), axis.text.y = element_text(size = 5)) +
+  labs(x = NULL, y = NULL, title = "Same-day correlations (descriptive, not forecasting)")
+```
+
+## 6. Correlation decay
+
+Plot all predictors and responses, one figure per predictor and horizon. Default static views use horizons 1 and 5 to limit HTML size; set `decay_horizons = horizons` for every horizon. All values are already calculated above. Self-correlation curves are included separately.
+
+```{r decay, fig.height=10, fig.width=13}
+plot_decay = function(h, predictor_name) {
+  ggplot(cors_plot_df |> filter(horizon == h, predictor == predictor_name),
+         aes(lag, correlation, color = response)) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_line(linewidth = 0.65) + geom_point(size = 0.9) +
+    facet_wrap(~airport, ncol = 3) +
+    scale_x_continuous(breaks = c(1, 5, 10, 15)) +
+    coord_cartesian(ylim = c(-1, 1)) + theme_bw() +
+    labs(title = paste("Horizon", h, "-", predictor_name), x = "Origin-relative lag", y = "Correlation") +
+    theme(legend.position = "bottom")
+}
+
+decay_horizons = c(1, 5)
+for(h in decay_horizons) {
+  for(p in predictor_cols) print(plot_decay(h, p))
+}
+```
+
+```{r self-correlation, fig.height=11}
+ggplot(cors_plot_df |> filter(horizon %in% horizons, predictor == response),
+       aes(target_relative_lag, correlation, color = response, group = interaction(response, horizon))) +
+  geom_line() + geom_point(size = 0.7) + facet_wrap(~airport, ncol = 3) +
+  coord_cartesian(ylim = c(-1, 1)) + theme_bw() +
+  labs(x = "Days before target", y = "Correlation", title = "Response self-correlation by forecast horizon")
+```
+
+## 7. Scatterplots: all airports, predictors, responses and lags
+
+Use the selectors below in the knitted HTML. The plots show all finite pairs, with each airport in its own panel and its own axis range. The Pearson correlations and counts are computed from the same pairs as the heatmaps. No sampling or fitting is required. Horizon zero and lag one are descriptive same-day scatterplots. Changing the selectors redraws the plots locally in the browser, without an R server.
+
+```{r scatter-data, echo=FALSE, results='asis'}
+# Send only raw cleaned columns and eligible row indices, not the entire lag matrix.
+scatter_data = list(
+  airports = airports,
+  predictors = predictor_cols,
+  responses = response_cols,
+  origins = origin_rows,
+  changes = as.list(change_lookup),
+  max_k = max_k,
+  data = lapply(airport_data, function(df) {
+    lapply(as.list(df[, predictor_cols, drop = FALSE]), function(x) {
+      x[!is.finite(x)] = NA_real_
+      x
+    })
+  })
+)
+cat('<div id="weather-scatter" style="border:1px solid #ccc;padding:12px">',
+    '<div style="display:flex;flex-wrap:wrap;gap:12px;margin-bottom:12px">',
+    '<label>Predictor <select id="w-p"></select></label>',
+    '<label>Response <select id="w-r"></select></label>',
+    '<label>Horizon <select id="w-h"></select></label>',
+    '<label>Lag <select id="w-k"></select></label></div>',
+    '<p id="w-description"></p>',
+    '<div id="w-panels" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(285px,1fr));gap:12px"></div></div>',
+    sep = '')
+cat('<script type="application/json" id="weather-scatter-data">',
+    jsonlite::toJSON(scatter_data, auto_unbox = TRUE, na = "null", digits = NA),
+    '</script>', sep = '')
+```
+
+<script>
+(function(){
+  const D = JSON.parse(document.getElementById('weather-scatter-data').textContent);
+  const get = id => document.getElementById(id);
+  const p=get('w-p'), r=get('w-r'), h=get('w-h'), k=get('w-k');
+  function options(el, values, selected){
+    values.forEach(v=>{const o=document.createElement('option');o.value=v;o.textContent=v;el.appendChild(o);});
+    el.value=selected;
+  }
+  options(p,D.predictors,'Mean.TemperatureF'); options(r,D.responses,'Mean.TemperatureF');
+  options(h,Object.keys(D.origins).map(Number).sort((a,b)=>a-b),1);
+  options(k,Array.from({length:D.max_k},(_,i)=>i+1),1);
+  function draw(){
+    const H=Number(h.value), K=Number(k.value), P=p.value, R=r.value;
+    const unavailable=K+(D.changes[P]||0)>D.max_k;
+    get('w-description').textContent=P+' (prev_'+K+') vs '+R+' (horizon '+H+'); actual lag = '+(H+K-1)+' days. '+(unavailable?'Change starts before available window.':'');
+    const panels=get('w-panels');panels.replaceChildren();
+    D.airports.forEach(a=>{
+      const div=document.createElement('div');div.style.border='1px solid #ddd';div.style.padding='4px';
+      const title=document.createElement('div');title.style.fontWeight='bold';title.style.textAlign='center';div.appendChild(title);
+      const canvas=document.createElement('canvas');canvas.width=600;canvas.height=400;canvas.style.width='100%';canvas.style.height='auto';div.appendChild(canvas);panels.appendChild(div);
+      const c=canvas.getContext('2d');c.scale(2,2);c.fillStyle='white';c.fillRect(0,0,300,200);
+      const xs=D.data[a][P],ys=D.data[a][R],pairs=[];
+      if(!unavailable) D.origins[String(H)].forEach(i=>{const x=xs[i-K],y=ys[i+H-1];if(Number.isFinite(x)&&Number.isFinite(y))pairs.push([x,y]);});
+      const n=pairs.length;let sx=0,sy=0,xx=0,yy=0,xy=0;
+      pairs.forEach(([x,y])=>{sx+=x;sy+=y;xx+=x*x;yy+=y*y;xy+=x*y;});
+      const den=Math.sqrt(Math.max(0,n*xx-sx*sx)*Math.max(0,n*yy-sy*sy));
+      const cor=den>0?(n*xy-sx*sy)/den:NaN;
+      title.textContent=a+' | n='+n+' | r='+(Number.isFinite(cor)?cor.toFixed(3):'NA');
+      if(!n){c.fillStyle='#555';c.fillText('No available pairs',75,90);return;}
+      let xmin=Infinity,xmax=-Infinity,ymin=Infinity,ymax=-Infinity;
+      pairs.forEach(([x,y])=>{xmin=Math.min(xmin,x);xmax=Math.max(xmax,x);ymin=Math.min(ymin,y);ymax=Math.max(ymax,y);});
+      if(xmin===xmax){xmin-=.5;xmax+=.5;}if(ymin===ymax){ymin-=.5;ymax+=.5;}
+      const xp=x=>40+244*(x-xmin)/(xmax-xmin),yp=y=>165-151*(y-ymin)/(ymax-ymin);
+      c.strokeStyle='#444';c.beginPath();c.moveTo(40,14);c.lineTo(40,165);c.lineTo(284,165);c.stroke();
+      c.font='9px sans-serif';c.fillStyle='#555';
+      for(let j=0;j<=4;j++){const f=j/4,x=xmin+f*(xmax-xmin),y=ymin+f*(ymax-ymin);c.textAlign='center';c.fillText(x.toPrecision(3),xp(x),178);c.textAlign='right';c.fillText(y.toPrecision(3),36,yp(y)+3);}
+      c.fillStyle='rgba(35,95,160,0.25)';pairs.forEach(([x,y])=>{c.fillRect(xp(x)-1,yp(y)-1,2,2);});
+    });
+  }
+  [p,r,h,k].forEach(el=>el.addEventListener('change',draw));draw();
+})();
+</script>
+
+### Ordinary R scatterplot function
+
+This function produces the same pairs as the interactive plots, for copying or saving an individual figure. Use `h = 0, k = 1` for same-day relationships.
+
+```{r scatter-function, fig.height=10}
+plot_scatter = function(h, k, predictor_name, response_name) {
+  plot_df = bind_rows(lapply(airports, function(a) {
+    get_pairs(a, h, k, predictor_name, response_name)
+  }))
+  ggplot(plot_df |> filter(is.finite(x), is.finite(y)), aes(x, y)) +
+    geom_point(alpha = 0.2, size = 0.7) +
+    facet_wrap(~airport, ncol = 3, scales = "free") + theme_bw() +
+    labs(title = paste("Horizon", h, "- lag", k), x = predictor_name, y = response_name)
+}
+plot_scatter(1, 1, "Mean.TemperatureF", "Mean.TemperatureF")
+```
+
+## 8. Seasonal patterns (descriptive)
+
+Fit separate annual sine/cosine curves for each airport and response, without weather predictors, to illustrate local climatology. These are descriptive fits using all historical data; the coefficients in the actual ridge model are fitted jointly with weather predictors and may differ.
+
+```{r seasonality, fig.height=12}
+season_df = weather_long |>
+  select(airport, date, all_of(response_cols)) |>
+  mutate(doy = yday(date), sin_year = sin(2*pi*doy/365.25),
+         cos_year = cos(2*pi*doy/365.25)) |>
+  pivot_longer(all_of(response_cols), names_to = "response", values_to = "value")
+
+season_predictions = list()
+for(a in airports) {
+  for(r in response_cols) {
+    current = season_df |> filter(airport == a, response == r, is.finite(value))
+    if(nrow(current) < 3) next
+    fit = lm(value ~ sin_year + cos_year, data = current)
+    grid = data.frame(doy = 1:365)
+    grid$sin_year = sin(2*pi*grid$doy/365.25)
+    grid$cos_year = cos(2*pi*grid$doy/365.25)
+    grid$predicted = predict(fit, newdata = grid)
+    grid$airport = a
+    grid$response = r
+    season_predictions[[length(season_predictions)+1L]] = grid
+  }
+}
+season_predictions = bind_rows(season_predictions)
+for(r in response_cols) {
+  print(ggplot(season_df |> filter(response == r), aes(doy, value)) +
+    geom_point(alpha = 0.08, size = 0.5) +
+    geom_line(data = season_predictions |> filter(response == r),
+              aes(doy, predicted), inherit.aes = FALSE, color = "firebrick", linewidth = 0.8) +
+    facet_wrap(~airport, ncol = 3, scales = "free_y") + theme_bw() +
+    labs(title = r, x = "Day of year", y = "Temperature or difference (F)"))
+}
+```
+
+## 9. Optional same-day regression diagnostics from the original EDA
+
+The earlier airport-specific files also fitted simple same-day temperature regressions. These are descriptive (the predictors would not be known on a future target day). This version applies the same exploratory formula to all airports, rather than using different formulas for ABQ and DTW. It uses eligible same-day rows and complete cases. The per-year fits are separate from the full-period fits.
+
+```{r same-day-regression, fig.height=11}
+regression_predictors = intersect(c("Max.Dew.PointF", "Max.Wind.SpeedMPH"), predictor_cols)
+if(length(regression_predictors) == 2L) {
+  regression_formula = reformulate(regression_predictors, response = "Mean.TemperatureF")
+  regression_results = list()
+  for(a in airports) {
+    current = airport_data[[a]][origin_rows[["0"]], ]
+    current = current[complete.cases(current[, c("Mean.TemperatureF", regression_predictors)]), ]
+    for(yr in c(0, years)) {
+      df = if(yr == 0) current else current[year(current$date) == yr, ]
+      if(nrow(df) <= length(regression_predictors) + 1L) next
+      fit = lm(regression_formula, data = df)
+      regression_results[[length(regression_results)+1L]] = data.frame(
+        airport = a, fit_year = if(yr == 0) "All years" else as.character(yr),
+        date = df$date, observed = df$Mean.TemperatureF,
+        predicted = fitted(fit), residual = residuals(fit))
+    }
+  }
+  regression_results = bind_rows(regression_results)
+  print(ggplot(regression_results |> filter(fit_year == "All years"), aes(observed, predicted)) +
+    geom_point(alpha = 0.15, size = 0.6) + geom_abline(slope = 1, intercept = 0) +
+    facet_wrap(~airport, ncol = 3, scales = "free") + theme_bw())
+  print(ggplot(regression_results |> filter(fit_year != "All years"), aes(date, residual)) +
+    geom_hline(yintercept = 0, linetype = "dashed") + geom_line(linewidth = 0.25) +
+    facet_wrap(~airport, ncol = 3) + theme_bw() + labs(title = "Residuals from separate yearly same-day fits"))
+}
+```
+
+## 10. Notes
+
+- Large raw correlations at long lags may reflect shared seasonal variation rather than short-term predictive information.
+- Correlations are marginal; a low correlation does not rule out predictive value conditional on other predictors.
+- Event indicators can be constant within an airport, giving undefined correlations.
+- For modeling, retain fold-specific preprocessing and evaluate any feature changes with historical CV. This EDA uses all historical years for description, not an independent performance estimate.

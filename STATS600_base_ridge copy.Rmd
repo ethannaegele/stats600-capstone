@@ -274,12 +274,11 @@ model_data[[1]] |>
 For each horizon and response, fit a ridge regression. 
 We have airport intercepts / fixed effects and airport-specific sine/cosine terms (interactions) to model seasonality at each airport; these are unpenalized.
 
-Two delta responses are log-transformed to ensure they're positive.
 All lagged weather variables are penalized, including lagged min/mean/max responses / temperatures; 
 Recall that lagged deltas are excluded from the model. 
 
 Model is linear in the coefficients, even though the seasonal predictors are nonlinear functions of the target date; 
-Each airport has three seasonal parameters (an intercept, sine coefficient, and cosine coefficient). 
+Each airport has an intercept and two seasonal parameters (sine coefficient, and cosine coefficient). 
 With 15 airports this gives 45 parameters including the overall intercept. The seasonal component is a conditional baseline, estimated jointly with weather effects.
 
 ```{r design-matrix}
@@ -878,3 +877,241 @@ saveRDS(
 - Set `run_nested_cv = FALSE` to skip the expensive nested stage while the
   group develops the model. Preliminary estimates will still be available.
   Do not report them as independent estimates of final performance.
+  
+  
+### More Evaluation / Exploration
+
+```{r overall-errors}
+
+prelim_errors_long |>
+  group_by(temperature) |>
+  summarise(
+    mse = mean(sq_error, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+errors_long |>
+  group_by(temperature) |>
+  summarise(
+    mse = mean(sq_error, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+
+```{r investigating-AR1}
+residuals_list = list()
+
+for(h in horizons) {
+
+  df = model_data[[h]]
+  x = make_x(df)
+
+  for(response in response_cols) {
+
+    key = model_key(h, response)
+    model = final_models[[key]]
+
+    # Get the rows that were used to train this model
+    train_idx = training_idx(df, years, response)
+
+    x_train = x[train_idx, , drop = FALSE]
+
+    # Impute using saved training medians
+    for(j in which(colnames(x_train) %in% lagged_cols)) {
+
+      bad = !is.finite(x_train[, j])
+      x_train[bad, j] = model$medians[j]
+
+    }
+
+    # Obtain fitted values at the selected lambda
+    fitted_values = as.numeric(
+      predict(
+        model$fit,
+        newx = x_train,
+        s = model$lambda
+      )
+    )
+
+    residuals_list[[key]] = data.frame(
+      airport = df$airport[train_idx],
+      date = df$target_date[train_idx],
+      horizon = h,
+      response = response,
+      observed = df[[response]][train_idx],
+      fitted = fitted_values,
+      residual = df[[response]][train_idx] - fitted_values
+    )
+  }
+}
+
+residuals_df = bind_rows(residuals_list) |>
+  arrange(horizon, response, airport, date)
+
+max_resid_lag = 15
+
+resid_cors_list = list()
+
+for(h in horizons) {
+
+  for(r in response_cols) {
+
+    for(a in airports) {
+
+      current_df = residuals_df |>
+        filter(
+          horizon == h,
+          response == r,
+          airport == a
+        ) |>
+        arrange(date)
+
+      for(k in 0:max_resid_lag) {
+
+        # Match residuals separated by exactly k days
+        lag_idx = match(
+          current_df$date - k,
+          current_df$date
+        )
+
+        resid_lagged = current_df$residual[lag_idx]
+
+        valid = is.finite(current_df$residual) &
+          is.finite(resid_lagged) &
+          year(current_df$date) == year(current_df$date - k)
+
+        current_cor = if(
+          sum(valid) > 1 &&
+          sd(current_df$residual[valid]) > 0 &&
+          sd(resid_lagged[valid]) > 0
+        ) {
+          cor(
+            current_df$residual[valid],
+            resid_lagged[valid]
+          )
+        } else {
+          NA_real_
+        }
+
+        resid_cors_list[[length(resid_cors_list)+1]] = 
+          data.frame(
+            horizon = h,
+            response = r,
+            airport = a,
+            lag = k,
+            correlation = current_cor,
+            n = sum(valid)
+          )
+      }
+    }
+  }
+}
+
+resid_cors_df = bind_rows(resid_cors_list)
+
+avg_resid_cors_df = resid_cors_df |>
+  group_by(horizon, response, lag) |>
+  summarise(
+    correlation = mean(correlation, na.rm = TRUE),
+    n_airports = sum(is.finite(correlation)),
+    .groups = "drop"
+  )
+
+ggplot(
+  data = avg_resid_cors_df,
+  aes(x = lag, y = correlation)
+) +
+  geom_line(linewidth = 0.8, color = "royalblue3") +
+  geom_point(color = "royalblue3") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  facet_grid(response ~ horizon) +
+  scale_x_continuous(breaks = seq(0, 15, 3)) +
+  coord_cartesian(ylim = c(-1, 1)) +
+  xlab("Lag (days)") +
+  ylab("Average residual autocorrelation") +
+  theme_bw()
+```
+
+```{r}
+rho_df = resid_cors_df |>
+  filter(lag == 1) |>
+  select(
+    horizon,
+    response,
+    airport,
+    rho = correlation
+  )
+
+ar1_comparison_df = resid_cors_df |>
+  left_join(
+    rho_df,
+    by = c("horizon", "response", "airport")
+  ) |>
+  mutate(
+    ar1_correlation = rho^lag
+  ) |>
+  group_by(horizon, response, lag) |>
+  summarise(
+    observed = mean(correlation, na.rm = TRUE),
+    theoretical = mean(ar1_correlation, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  pivot_longer(
+    cols = c(observed, theoretical),
+    names_to = "type",
+    values_to = "correlation"
+  )
+ggplot(
+  data = ar1_comparison_df,
+  aes(
+    x = lag,
+    y = correlation,
+    color = type,
+    linetype = type
+  )
+) +
+  geom_line(linewidth = 1) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  facet_grid(response ~ horizon) +
+  scale_x_continuous(breaks = seq(0, 15, 3)) +
+  coord_cartesian(ylim = c(-1, 1)) +
+  scale_color_manual(
+    values = c(
+      "observed" = "royalblue3",
+      "theoretical" = "red3"
+    )
+  ) +
+  xlab("Lag (days)") +
+  ylab("Residual autocorrelation") +
+  theme_bw()
+```
+
+```{r}
+ggplot(
+  data = rho_df,
+  aes(
+    x = factor(horizon),
+    y = airport,
+    fill = rho
+  )
+) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(label = round(rho, 2)),
+    size = 3
+  ) +
+  facet_wrap(~response, nrow = 1) +
+  scale_fill_gradient2(
+    low = "royalblue3",
+    mid = "white",
+    high = "red3",
+    midpoint = 0,
+    limits = c(-1, 1)
+  ) +
+  xlab("Horizon") +
+  ylab("Airport") +
+  labs(fill = "Lag-1 correlation") +
+  theme_bw()
+```
+
