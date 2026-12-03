@@ -293,7 +293,7 @@ make_x = function(df, airport_levels = airports, weather_cols = lagged_cols) { #
 
   # Use the target dates for seasonality predictor, because these are the days we are predicting.
   day_of_year = yday(df$target_date)
-  sin_year = sin(2*pi*day_of_year/365.25)
+  sin_year = sin(2*pi*day_of_year/365.25) # one-year period
   cos_year = cos(2*pi*day_of_year/365.25)
 
   # Interact both seasonal terms with each airport.
@@ -1138,6 +1138,119 @@ ggplot(
   xlab("Horizon") +
   ylab("Airport") +
   labs(fill = "Lag-1 correlation") +
+  theme_bw()
+```
+```{r standard-residual-diagnostics}
+ggplot(
+  data = residuals_df,
+  aes(x = fitted, y = residual)
+) +
+  geom_point(alpha = 0.05, size = 0.5) +
+  geom_hline(
+    yintercept = 0,
+    color = "red3",
+    linetype = "dashed"
+  ) +
+  facet_grid(response ~ horizon, scales = "free") +
+  xlab("Fitted values") +
+  ylab("Residuals") +
+  ggtitle("Residuals vs. Fitted Values") +
+  theme_bw()
+
+for(h in horizons) {
+
+  for(r in response_cols) {
+
+    current_df = residuals_df |>
+      filter(
+        horizon == h,
+        response == r
+      )
+
+    p = ggplot(
+      data = current_df,
+      aes(x = date, y = residual)
+    ) +
+      geom_point(alpha = 0.15, size = 0.5) +
+      geom_hline(
+        yintercept = 0,
+        color = "red3",
+        linetype = "dashed"
+      ) +
+      facet_wrap(~airport, ncol = 3) +
+      xlab("Target date") +
+      ylab("Residuals") +
+      ggtitle(paste(r, "- Horizon", h)) +
+      theme_bw()
+
+    print(p)
+  }
+}
+```
+```{r simpler-of-above}
+selected_airport = "DEN"
+selected_horizon = 5
+
+ggplot(
+  data = residuals_df |>
+    filter(
+      airport == selected_airport,
+      horizon == selected_horizon,
+      response == "Mean.TemperatureF"
+    ),
+  aes(x = date, y = residual)
+) +
+  geom_point(alpha = 0.3, size = 0.8) +
+  geom_hline(
+    yintercept = 0,
+    color = "red3",
+    linetype = "dashed"
+  ) +
+  xlab("Date") +
+  ylab("Residual") +
+  ggtitle(
+    paste("Mean Temperature Residuals:", selected_airport,
+          "- Horizon", selected_horizon)
+  ) +
+  theme_bw()
+```
+
+
+```{r actual vs fitted}
+observed_predicted_df = bind_rows(
+  lapply(
+    c("Min.TemperatureF", 
+      "Mean.TemperatureF", 
+      "Max.TemperatureF"),
+    function(r) {
+      outer_predictions |>
+        transmute(
+          airport,
+          year,
+          horizon,
+          temperature = r,
+          observed = .data[[r]],
+          predicted = .data[[paste0(r, "_pred")]]
+        )
+    }
+  )
+)
+
+ggplot(
+  data = observed_predicted_df,
+  aes(x = observed, y = predicted)
+) +
+  geom_point(alpha = 0.05, size = 0.5) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    color = "red3",
+    linetype = "dashed"
+  ) +
+  facet_grid(temperature ~ horizon) +
+  coord_equal() +
+  xlab("Observed temperature") +
+  ylab("Predicted temperature") +
   theme_bw()
 ```
 

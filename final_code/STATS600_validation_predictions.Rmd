@@ -13,7 +13,10 @@ library(lubridate)
 library(glmnet)
 
 model_file = "STATS600_base_ridge_results.rds" # saved results from training 
-test_file = "..." # replace with released filename
+test_file = "dummy.rda" # replace with released filename
+test_object = "weather"
+truth_file = NULL
+truth_object = NULL
 
 results = readRDS(model_file) # taking relevant information from the training file
 final_models = results$final_models
@@ -356,5 +359,5 @@ mspe_by_horizon
 saveRDS(list(predictions = predictions, scored = test_eval$predictions,
              errors_long = errors_long, summary = summary,
              mspe_by_airport = mspe_by_airport, mspe_by_horizon = mspe_by_horizon),
-        "STATS600_test_results.rds")
+        "STATS600_dummy_results.rds")
 ```
