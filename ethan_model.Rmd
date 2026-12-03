@@ -210,7 +210,11 @@ weather_small <- weather_final[weather_final$Airport %in% c('ABQ', 'ATL', 'BOS',
 
 
 
+
+
 # Attempting full AIC + CV workflow
+
+## Baseline preparation and CV functions
 
 ```{r}
 
@@ -1268,8 +1272,835 @@ fit_final_from_cv <- function(
 }
 ```
 
+## GLS + ridge functions
 
 
+
+```{r}
+whiten_ar1 <- function(x, group, day, rho) {
+
+  x <- as.matrix(x)
+
+  if (nrow(x) != length(group) ||
+      nrow(x) != length(day)) {
+    stop("Inconsistent dimensions in whitening.")
+  }
+
+  if (anyNA(group) || anyNA(day)) {
+    stop("Missing group or day values.")
+  }
+
+  if (!is.finite(rho) || abs(rho) >= 1) {
+    stop("rho must be strictly between -1 and 1.")
+  }
+
+  # Sort by group and day
+  ord <- order(group, day)
+
+  x_sorted <- x[ord, , drop = FALSE]
+  group_sorted <- as.character(group[ord])
+  day_sorted <- day[ord]
+
+  n <- nrow(x_sorted)
+
+  # Identify observations with a predecessor
+  # in the same group
+  idx <- which(
+    group_sorted[-1L] == group_sorted[-n]
+  ) + 1L
+
+  # Account for possible gaps in the time variable
+  gaps <- day_sorted[idx] - day_sorted[idx - 1L]
+
+  if (any(gaps <= 0) || any(gaps != floor(gaps))) {
+    stop("Invalid or duplicated days within groups.")
+  }
+
+  rho_gap <- rho^gaps
+
+  # Perform whitening
+  x_white <- x_sorted
+
+  x_white[idx, ] <- (
+    x_sorted[idx, , drop = FALSE] -
+      rho_gap * x_sorted[idx - 1L, , drop = FALSE]
+  ) / sqrt(1 - rho_gap^2)
+
+  # Restore original observation ordering
+  x_white[order(ord), , drop = FALSE]
+}
+```
+
+
+```{r}
+fit_ridge_gls <- function(
+    train,
+    formula,
+    lambda_grid = 10^seq(3, -5, length.out = 100),
+    ar1 = TRUE,
+    rho_formula = NULL,
+    gls_control = glsControl(),
+    alpha = 0
+) {
+
+  lambda_grid <- sort(
+    unique(lambda_grid),
+    decreasing = TRUE
+  )
+
+  if (length(lambda_grid) < 2 ||
+      any(!is.finite(lambda_grid)) ||
+      any(lambda_grid <= 0)) {
+    stop("Supply at least two positive lambda values.")
+  }
+
+  train <- droplevels(train)
+
+  # Construct model frame and design matrix
+  mf <- model.frame(
+    formula,
+    data = train,
+    na.action = na.fail,
+    drop.unused.levels = TRUE
+  )
+
+  Terms <- terms(mf)
+
+  X <- model.matrix(Terms, data = mf)
+  y <- model.response(mf)
+
+  if (any(!is.finite(X)) || any(!is.finite(y))) {
+    stop("Nonfinite values in training data.")
+  }
+
+  # Store factor levels and contrasts for prediction
+  xlevels <- lapply(
+    mf[vapply(mf, is.factor, logical(1))],
+    levels
+  )
+
+  contrasts <- attr(X, "contrasts")
+  column_names <- colnames(X)
+
+  # Identify quantitative weather predictors
+  penalized <- column_names == "temp_day15" |
+    grepl("_day([1-9]|1[0-5])$", column_names)
+
+  unpenalized <- !penalized
+
+  if (sum(penalized) < 2) {
+    stop("At least two penalized predictors are required.")
+  }
+
+  # Standardization parameters from training data only
+  centers <- colMeans(
+    X[, penalized, drop = FALSE]
+  )
+
+  scales <- apply(
+    X[, penalized, drop = FALSE],
+    2,
+    sd
+  )
+
+  if (any(!is.finite(scales)) || any(scales == 0)) {
+    stop("Constant or invalid quantitative predictor.")
+  }
+
+  # Standardize quantitative predictors
+  X[, penalized] <- scale(
+    X[, penalized, drop = FALSE],
+    center = centers,
+    scale = scales
+  )
+
+  # Estimate rho using an ordinary GLS model
+  if (ar1) {
+
+    # By default, use the full ridge model formula
+    if (is.null(rho_formula)) {
+      rho_formula <- formula
+    }
+
+    pilot_gls <- nlme::gls(
+      model = rho_formula,
+      data = train,
+      correlation = nlme::corAR1(
+        form = ~ day | AirportMonthYear
+      ),
+      method = "ML",
+      na.action = na.fail,
+      control = gls_control
+    )
+
+    rho <- as.numeric(
+      coef(
+        pilot_gls$modelStruct$corStruct,
+        unconstrained = FALSE
+      )
+    )
+
+  } else {
+
+    rho <- 0
+
+  }
+
+  # Whiten design matrix and response
+  if (ar1) {
+
+    whitened <- whiten_ar1(
+      cbind(y, X),
+      group = train$AirportMonthYear,
+      day = train$day,
+      rho = rho
+    )
+
+    y_white <- whitened[, 1]
+    X_white <- whitened[, -1, drop = FALSE]
+
+  } else {
+
+    y_white <- y
+    X_white <- X
+
+  }
+
+  # Separate penalized and unpenalized predictors
+  U <- X_white[, unpenalized, drop = FALSE]
+  Z <- X_white[, penalized, drop = FALSE]
+
+  # Partial out unpenalized predictors
+  qr_U <- qr(U)
+
+  if (qr_U$rank < ncol(U)) {
+    stop("Unpenalized design matrix is rank deficient.")
+  }
+
+  y_partial <- qr.resid(qr_U, y_white)
+  Z_partial <- qr.resid(qr_U, Z)
+
+  # Fit ridge penalty path
+  ridge_fit <- glmnet::glmnet(
+    x = Z_partial,
+    y = y_partial,
+    family = "gaussian",
+    alpha = alpha,
+    lambda = lambda_grid,
+    intercept = FALSE,
+    standardize = FALSE,
+    thresh = 1e-10
+  )
+
+  # Verify that the entire requested path was fitted
+  if (length(ridge_fit$lambda) != length(lambda_grid) ||
+      !isTRUE(all.equal(ridge_fit$lambda, lambda_grid))) {
+    stop("glmnet did not fit the complete lambda grid.")
+  }
+
+  # Extract penalized coefficients for each lambda
+  beta_penalized <- as.matrix(ridge_fit$beta)
+
+  # Recover unpenalized coefficients for each lambda
+  beta_unpenalized <- qr.coef(
+    qr_U,
+    y_white - Z %*% beta_penalized
+  )
+
+  # Assemble full coefficient matrix
+  beta <- matrix(
+    0,
+    nrow = ncol(X),
+    ncol = length(lambda_grid),
+    dimnames = list(
+      column_names,
+      as.character(lambda_grid)
+    )
+  )
+
+  beta[penalized, ] <- beta_penalized
+  beta[unpenalized, ] <- beta_unpenalized
+
+  return(list(
+    coefficients = beta,
+    lambda = ridge_fit$lambda,
+    rho = rho,
+    formula = formula,
+    terms = Terms,
+    column_names = column_names,
+    xlevels = xlevels,
+    contrasts = contrasts,
+    penalized = penalized,
+    centers = centers,
+    scales = scales,
+    ar1 = ar1,
+    alpha = alpha
+  ))
+}
+```
+
+```{r}
+predict_ridge_gls <- function(
+    fit,
+    newdata,
+    lambda = NULL
+) {
+
+  # Construct design matrix using training model terms
+  Terms <- delete.response(fit$terms)
+
+  mf <- model.frame(
+    Terms,
+    data = newdata,
+    na.action = na.fail,
+    xlev = fit$xlevels
+  )
+
+  X <- model.matrix(
+    Terms,
+    data = mf,
+    contrasts.arg = fit$contrasts
+  )
+
+  # Ensure training and prediction matrices agree
+  if (!setequal(colnames(X), fit$column_names)) {
+    stop("Prediction design matrix differs from training.")
+  }
+
+  X <- X[, fit$column_names, drop = FALSE]
+
+  # Standardize using training parameters
+  X[, fit$penalized] <- scale(
+    X[, fit$penalized, drop = FALSE],
+    center = fit$centers,
+    scale = fit$scales
+  )
+
+  if (any(!is.finite(X))) {
+    stop("Nonfinite values in prediction data.")
+  }
+
+  # Predict for all fitted lambda values
+  if (is.null(lambda)) {
+
+    return(X %*% fit$coefficients)
+
+  }
+
+  # Predict for specified fitted lambda values
+  idx <- match(lambda, fit$lambda)
+
+  if (anyNA(idx)) {
+    stop("Requested lambda was not included in fitted path.")
+  }
+
+  pred <- X %*% fit$coefficients[, idx, drop = FALSE]
+
+  if (length(idx) == 1) {
+    return(as.numeric(pred))
+  }
+
+  return(pred)
+}
+```
+
+
+```{r}
+cv_ridge_gls <- function(
+    weather_data,
+    outcome,
+    formula,
+    lambda_grid = 10^seq(3, -5, length.out = 100),
+    ar1 = TRUE,
+    rho_formula = NULL,
+    gls_control = glsControl(),
+    alpha = 0,
+    verbose = TRUE
+) {
+
+  cv_start_time <- Sys.time()
+
+  lambda_grid <- sort(
+    unique(lambda_grid),
+    decreasing = TRUE
+  )
+
+  if (!outcome %in% names(weather_data)) {
+    stop("Invalid outcome.")
+  }
+
+  outcome_data <- weather_data[[outcome]]
+
+  development <- outcome_data$development
+  years <- outcome_data$cv_years
+
+  n_folds <- length(years)
+  n_lambda <- length(lambda_grid)
+
+  # Store validation SSE for every lambda and fold
+  fold_SSE <- matrix(
+    NA_real_,
+    nrow = n_folds,
+    ncol = n_lambda,
+    dimnames = list(years, lambda_grid)
+  )
+
+  fold_n <- numeric(n_folds)
+  fold_rho <- numeric(n_folds)
+  fold_time <- numeric(n_folds)
+
+  # Temporarily store predictions for every lambda
+  fold_predictions <- vector("list", n_folds)
+
+  for (i in seq_along(years)) {
+
+    start_time <- Sys.time()
+
+    val_year <- years[i]
+
+    if (verbose) {
+      cat(
+        "\nOutcome:", outcome,
+        "| Validation year:", val_year,
+        "| Fold:", i, "of", n_folds, "\n"
+      )
+    }
+
+    # Leave one year out
+    train <- development[
+      development$year != val_year, ,
+      drop = FALSE
+    ]
+
+    validation <- outcome_data$folds[[as.character(val_year)]]
+
+    # Estimate rho and fit ridge penalty path
+    fit <- fit_ridge_gls(
+      train = train,
+      formula = formula,
+      lambda_grid = lambda_grid,
+      ar1 = ar1,
+      rho_formula = rho_formula,
+      gls_control = gls_control,
+      alpha = alpha
+    )
+
+    # Predict validation observations for every lambda
+    pred <- predict_ridge_gls(
+      fit,
+      newdata = validation
+    )
+
+    if (nrow(pred) != nrow(validation) ||
+        ncol(pred) != n_lambda ||
+        any(!is.finite(pred)) ||
+        any(!is.finite(validation$value))) {
+      stop(
+        paste("Invalid predictions for year", val_year)
+      )
+    }
+
+    # Error matrix: one column per lambda
+    errors <- validation$value - pred
+
+    # Store sum of squared errors for each lambda
+    fold_SSE[i, ] <- colSums(errors^2)
+
+    fold_n[i] <- nrow(validation)
+    fold_rho[i] <- fit$rho
+
+    fold_predictions[[i]] <- pred
+
+    fold_time[i] <- as.numeric(
+      difftime(
+        Sys.time(), start_time,
+        units = "secs"
+      )
+    )
+
+    if (verbose) {
+      cat("Estimated rho:", round(fit$rho, 4), "\n")
+      cat(
+        "Minimum fold MSE:",
+        min(fold_SSE[i, ] / fold_n[i]), "\n"
+      )
+      cat(
+        "Elapsed seconds:",
+        round(fold_time[i], 1), "\n"
+      )
+    }
+  }
+
+  # Pooled CV MSE for each lambda
+  cv_mse <- colSums(fold_SSE) / sum(fold_n)
+
+  # Annual MSE for each lambda
+  fold_MSE <- sweep(
+    fold_SSE,
+    1,
+    fold_n,
+    FUN = "/"
+  )
+
+  # Select a single optimal lambda across all folds
+  best_idx <- which.min(cv_mse)
+  best_lambda <- lambda_grid[best_idx]
+
+  # Store full CV error curve
+  cv_curve <- data.frame(
+    lambda = lambda_grid,
+    MSE = cv_mse,
+    RMSE = sqrt(cv_mse),
+    mean_annual_MSE = colMeans(fold_MSE),
+    sd_annual_MSE = apply(fold_MSE, 2, sd)
+  )
+
+  # Reconstruct individual predictions at optimal lambda
+  predictions <- vector("list", n_folds)
+  fold_results <- vector("list", n_folds)
+
+  for (i in seq_along(years)) {
+
+    validation <- outcome_data$folds[[as.character(years[i])]]
+
+    pred <- fold_predictions[[i]][, best_idx]
+
+    errors <- validation$value - pred
+
+    predictions[[i]] <- data.frame(
+      Airport = validation$Airport,
+      Date = validation$Date,
+      year = validation$year,
+      month = validation$month,
+      day = validation$day,
+      outcome = outcome,
+      observed = validation$value,
+      predicted = pred,
+      error = errors
+    )
+
+    fold_results[[i]] <- data.frame(
+      year = years[i],
+      n_validation = fold_n[i],
+      rho = fold_rho[i],
+      lambda = best_lambda,
+      MSE = mean(errors^2),
+      RMSE = sqrt(mean(errors^2)),
+      MAE = mean(abs(errors)),
+      bias = mean(pred - validation$value),
+      elapsed_seconds = fold_time[i]
+    )
+  }
+
+  predictions <- do.call(rbind, predictions)
+  fold_results <- do.call(rbind, fold_results)
+
+  rownames(predictions) <- NULL
+  rownames(fold_results) <- NULL
+
+  total_elapsed <- as.numeric(
+    difftime(
+      Sys.time(), cv_start_time,
+      units = "mins"
+    )
+  )
+
+  cat(
+    "\nCross-validation complete.",
+    "\nOutcome:", outcome,
+    "\nAR(1):", ar1,
+    "\nOptimal lambda:", best_lambda,
+    "\nCV MSE:", round(cv_mse[best_idx], 4),
+    "\nCV RMSE:", round(sqrt(cv_mse[best_idx]), 4),
+    "\nTotal elapsed time:", round(total_elapsed, 2),
+    "minutes\n"
+  )
+
+  return(list(
+    outcome = outcome,
+    best_lambda = best_lambda,
+    CV_MSE = cv_mse[best_idx],
+    CV_RMSE = sqrt(cv_mse[best_idx]),
+    CV_MAE = mean(abs(predictions$error)),
+    mean_annual_MSE = mean(fold_results$MSE),
+    sd_annual_MSE = sd(fold_results$MSE),
+    cv_curve = cv_curve,
+    fold_results = fold_results,
+    fold_MSE = fold_MSE,
+    predictions = predictions,
+    total_elapsed_minutes = total_elapsed,
+
+    specification = list(
+      formula = formula,
+      lambda_grid = lambda_grid,
+      ar1 = ar1,
+      rho_formula = rho_formula,
+      gls_control = gls_control,
+      alpha = alpha
+    )
+  ))
+}
+```
+
+
+```{r}
+fit_final_ridge_from_cv <- function(
+    weather_data,
+    cv_result
+) {
+
+  outcome <- cv_result$outcome
+  spec <- cv_result$specification
+
+  train <- weather_data[[outcome]]$development
+
+  start_time <- Sys.time()
+
+  # Re-estimate rho and fit ridge path
+  # using all development observations
+  fit <- fit_ridge_gls(
+    train = train,
+    formula = spec$formula,
+    lambda_grid = spec$lambda_grid,
+    ar1 = spec$ar1,
+    rho_formula = spec$rho_formula,
+    gls_control = spec$gls_control,
+    alpha = spec$alpha
+  )
+
+  fit$outcome <- outcome
+  fit$best_lambda <- cv_result$best_lambda
+  fit$CV_MSE <- cv_result$CV_MSE
+  fit$CV_RMSE <- cv_result$CV_RMSE
+  fit$specification <- spec
+
+  fit$elapsed_minutes <- as.numeric(
+    difftime(
+      Sys.time(), start_time,
+      units = "mins"
+    )
+  )
+
+  cat(
+    "\nFinal ridge model fitted.",
+    "\nOutcome:", outcome,
+    "\nLambda:", fit$best_lambda,
+    "\nEstimated rho:", fit$rho,
+    "\nElapsed minutes:", fit$elapsed_minutes,
+    "\n"
+  )
+
+  return(fit)
+}
+```
+
+```{r}
+evaluate_final_ridge <- function(
+    weather_data,
+    fit,
+    dataset = "test"
+) {
+
+  dataset <- match.arg(
+    dataset,
+    c("development", "test")
+  )
+
+  outcome <- fit$outcome
+
+  d <- weather_data[[outcome]][[dataset]]
+
+  # Predict at the lambda chosen during CV
+  pred <- predict_ridge_gls(
+    fit,
+    newdata = d,
+    lambda = fit$best_lambda
+  )
+
+  if (length(pred) != nrow(d) ||
+      any(!is.finite(pred)) ||
+      any(!is.finite(d$value))) {
+    stop("Invalid predictions or responses.")
+  }
+
+  errors <- d$value - pred
+
+  return(list(
+    outcome = outcome,
+    dataset = dataset,
+    n = nrow(d),
+    MSE = mean(errors^2),
+    RMSE = sqrt(mean(errors^2)),
+    MAE = mean(abs(errors)),
+    bias = mean(pred - d$value),
+
+    predictions = data.frame(
+      Airport = d$Airport,
+      Date = d$Date,
+      year = d$year,
+      month = d$month,
+      day = d$day,
+      outcome = outcome,
+      observed = d$value,
+      predicted = pred,
+      error = errors
+    )
+  ))
+}
+```
+
+
+```{r}
+cv_ridge_all_outcomes <- function(
+    weather_data,
+    model_name,
+    n_days = 1,
+    include_min_max = FALSE,
+    airport_fixed = FALSE,
+    include_month = TRUE,
+    ar1 = TRUE,
+    lambda_grid = 10^seq(3, -5, length.out = 100),
+    rho_formula = NULL,
+    gls_control = glsControl(),
+    alpha = 0,
+    verbose = FALSE,
+    save_dir = "result_files/",
+    outcomes = c(
+      "Min.TemperatureF",
+      "Mean.TemperatureF",
+      "Max.TemperatureF"
+    )
+) {
+
+  start_time <- Sys.time()
+
+  dir.create(
+    save_dir,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  results <- setNames(
+    vector("list", length(outcomes)),
+    outcomes
+  )
+
+  for (outcome in outcomes) {
+
+    cat(
+      "\n========================================\n",
+      "Outcome: ", outcome, "\n",
+      "Model: ", model_name, "\n",
+      "Historical days: ", n_days, "\n",
+      "========================================\n",
+      sep = ""
+    )
+
+    # Construct full predictor formula
+    scope <- make_scope(
+      outcome = outcome,
+      n_days = n_days,
+      include_min_max = include_min_max,
+      airport_fixed = airport_fixed,
+      month_lower = FALSE,
+      month_upper = include_month
+    )
+
+    # Run CV
+    cv_result <- cv_ridge_gls(
+      weather_data = weather_data,
+      outcome = outcome,
+      formula = scope$upper,
+      lambda_grid = lambda_grid,
+      ar1 = ar1,
+      rho_formula = rho_formula,
+      gls_control = gls_control,
+      alpha = alpha,
+      verbose = verbose
+    )
+
+    cv_result$model_name <- model_name
+
+    cv_result$scope_settings <- list(
+      n_days = n_days,
+      include_min_max = include_min_max,
+      airport_fixed = airport_fixed,
+      include_month = include_month
+    )
+
+    # Construct filename
+    outcome_short <- tolower(
+      sub("\\.TemperatureF$", "", outcome)
+    )
+
+    filename <- file.path(
+      save_dir,
+      paste0(
+        "cv_", outcome_short, "_", model_name,
+        "_", n_days, "_days.rds"
+      )
+    )
+
+    # Save each outcome immediately
+    saveRDS(cv_result, filename)
+
+    results[[outcome]] <- cv_result
+
+    cat("Results saved to:", filename, "\n")
+  }
+
+  # Construct comparison table
+  comparison <- do.call(
+    rbind,
+    lapply(results, function(x) {
+
+      data.frame(
+        outcome = x$outcome,
+        model = model_name,
+        n_days = n_days,
+        lambda = x$best_lambda,
+        mean_rho = mean(x$fold_results$rho),
+        MSE = x$CV_MSE,
+        RMSE = x$CV_RMSE,
+        MAE = x$CV_MAE,
+        elapsed_minutes = x$total_elapsed_minutes
+      )
+    })
+  )
+
+  rownames(comparison) <- NULL
+
+  total_elapsed <- as.numeric(
+    difftime(
+      Sys.time(), start_time,
+      units = "mins"
+    )
+  )
+
+  print(comparison)
+
+  cat(
+    "\nAll outcomes completed.",
+    "\nTotal elapsed time:", round(total_elapsed, 2),
+    "minutes\n"
+  )
+
+  return(list(
+    results = results,
+    comparison = comparison,
+    total_elapsed_minutes = total_elapsed
+  ))
+}
+```
+
+
+
+
+
+
+
+
+# Model fitting and eval
 
 
 ## OLS
@@ -1523,8 +2354,115 @@ lme_ar1_random_airportmonthyear_results <- cv_all_outcomes(weather_data,
 
 
 
+## GLS AR(1) + Ridge
+
+```{r}
+outcome <- "Mean.TemperatureF"
+
+scope <- make_scope(
+  outcome = outcome,
+  n_days = 3,
+  include_min_max = FALSE,
+  airport_fixed = TRUE,
+  month_lower = FALSE,
+  month_upper = TRUE
+)
+
+
+cv_mean_ridge_ar1 <- cv_ridge_gls(
+  weather_data = weather_data,
+  outcome = outcome,
+  formula = scope$upper,
+  lambda_grid = 10^seq(3, -5, length.out = 100),
+  ar1 = TRUE,
+  verbose = TRUE
+)
+
+saveRDS(
+  cv_mean_ridge_ar1,
+  "cv_mean_ridge_ar1_3_days.rds"
+)
+```
+
+```{r}
+cv_mean_ridge <- cv_ridge_gls(
+  weather_data = weather_data,
+  outcome = outcome,
+  formula = scope$upper,
+  lambda_grid = 10^seq(3, -5, length.out = 100),
+  ar1 = FALSE,
+  verbose = TRUE
+)
+
+saveRDS(
+  cv_mean_ridge,
+  "cv_mean_ridge_3_days.rds"
+)
+```
+
+
+```{r}
+ridge_ar1_3_days_results <- cv_ridge_all_outcomes(
+  weather_data = weather_data,
+  model_name = "ridge_fixed_airport_effect_ar1",
+  n_days = 3,
+  include_min_max = FALSE,
+  airport_fixed = TRUE,
+  include_month = TRUE,
+  ar1 = TRUE
+)
+```
+
+```{r}
+ridge_ar1_3_days_results$comparison
+```
+
+
+### 5 days of historical data
+
+
+```{r}
+ridge_ar1_5_days_results <- cv_ridge_all_outcomes(
+  weather_data = weather_data,
+  model_name = "ridge_fixed_airport_effect_ar1",
+  n_days = 5,
+  include_min_max = FALSE,
+  airport_fixed = TRUE,
+  include_month = TRUE,
+  ar1 = TRUE
+)
+```
 
 
 
 
+
+### 10 days of historical data
+
+```{r}
+ridge_ar1_10_days_results <- cv_ridge_all_outcomes(
+  weather_data = weather_data,
+  model_name = "ridge_fixed_airport_effect_ar1",
+  n_days = 10,
+  include_min_max = FALSE,
+  airport_fixed = TRUE,
+  include_month = TRUE,
+  ar1 = TRUE
+)
+```
+
+
+### 15 days of historical data
+
+```{r}
+ridge_ar1_10_days_results <- cv_ridge_all_outcomes(
+  weather_data = weather_data,
+  model_name = "ridge_fixed_airport_effect_ar1",
+  n_days = 15,
+  include_min_max = FALSE,
+  airport_fixed = TRUE,
+  include_month = TRUE,
+  ar1 = TRUE
+)
+```
 
