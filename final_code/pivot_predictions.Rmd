@@ -1,0 +1,25 @@
+---
+title: "pivot_predictions"
+author: "Talia Duffy, taliagd"
+date: "2026-12-04"
+output: html_document
+---
+
+```{r}
+library(tidyverse)
+df = read.csv("STATS600_test_predictions.csv")
+```
+
+```{r}
+predictions_long = df |>
+  pivot_longer(
+    cols = c("Max.TemperatureF_pred", "Mean.TemperatureF_pred", "Min.TemperatureF_pred"),
+    names_to = "temp_type",
+    values_to = "temp_pred"
+  )
+```
+
+```{r}
+write.csv(predictions_long, file = "STATS600_test_predictions_long.csv")
+```
+
