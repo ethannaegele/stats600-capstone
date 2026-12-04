@@ -7,14 +7,15 @@ output: html_document
 
 Change `test_file` to the released data file. The input adapter assumes the same wide airport-prefixed columns and ISO date row names as `weather.rda`. It accepts an RData/RDA file or RDS data frame. Set `truth_file` if observed target temperatures are released separately in the same wide layout. No models are refitted.
 
+
 ```{r setup, message=FALSE}
 library(tidyverse)
 library(lubridate)
 library(glmnet)
 
 model_file = "STATS600_base_ridge_results.rds" # saved results from training 
-test_file = "dummy.rda" # replace with released filename
-test_object = "weather"
+test_file = "weather.test.rda" # replace with released filename
+test_object = "weather.test"
 truth_file = NULL
 truth_object = NULL
 
@@ -48,17 +49,30 @@ read_weather = function(path, object = NULL) {
   }
   stopifnot(is.data.frame(x) || is.matrix(x))
   x = as.data.frame(x, stringsAsFactors = FALSE)
-  dates = as.Date(rownames(x), format = "%Y-%m-%d")
-  if(anyNA(dates) || anyDuplicated(dates)) stop("Expected unique ISO dates as row names; adjust input adapter.")
+  # Due to difference in index formatting between training and testing data, had to make some changes here:
+  if(all(grepl("^\\d{1,2}-\\d{1,2}$", rownames(x)))) {
+    dates = as.Date(
+      paste0("2026-", rownames(x)), # Assigning an arbitrary year so the rest of our code runs smoothly
+      format = "%Y-%m-%d"
+    )
+  } else {
+    dates = as.Date(rownames(x), format = "%Y-%m-%d")
+  }
+  if(anyNA(dates) || anyDuplicated(dates)) {
+    stop("Expected unique, valid dates.")
+  }
+  
+  rownames(x) = as.character(dates)
+  
   x[order(dates), , drop = FALSE]
 }
 
-weather = read_weather(test_file, test_object)
-dates = as.Date(rownames(weather))
-# Keep only information available at the forecast origin.
-# The full input is retained separately for scoring, never as predictors.
-weather_input = weather
-weather = weather[day(dates) <= 15, , drop = FALSE]
+weather_input = read_weather(test_file, test_object)
+
+dates = as.Date(rownames(weather_input))
+
+weather = weather_input[day(dates) <= 15, , drop = FALSE]
+
 dates = as.Date(rownames(weather))
 validation_year = unique(year(dates))
 stopifnot(length(validation_year) == 1)
@@ -359,5 +373,5 @@ mspe_by_horizon
 saveRDS(list(predictions = predictions, scored = test_eval$predictions,
              errors_long = errors_long, summary = summary,
              mspe_by_airport = mspe_by_airport, mspe_by_horizon = mspe_by_horizon),
-        "STATS600_dummy_results.rds")
+        "STATS600_test_results.rds")
 ```
